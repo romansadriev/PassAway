@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_TAB, VK_V,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
+    VK_RETURN, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -44,6 +45,28 @@ impl std::fmt::Display for AutoTypeError {
 
 fn foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+fn is_key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 }
+}
+
+/// The hotkey that triggers auto-type is itself held with Ctrl+Alt — if we
+/// start sending synthetic keystrokes while the user's fingers are still
+/// physically on those keys, releasing them mid-sequence can be
+/// misinterpreted by the target window (Alt in particular is special to a
+/// lot of Windows UI — menu activation, etc.) and yank focus away, which
+/// looks exactly like "auto-type stops after a couple of characters" even
+/// though nothing actually went wrong on our end. Wait briefly for a clean
+/// keyboard state before typing anything.
+fn wait_for_hotkey_modifiers_released() {
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while (is_key_down(VK_CONTROL) || is_key_down(VK_MENU)) && std::time::Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn ensure_focus_unchanged(expected: HWND) -> Result<(), AutoTypeError> {
@@ -179,6 +202,8 @@ fn type_obfuscated(text: &str, target: HWND) -> Result<(), AutoTypeError> {
 /// window is currently focused — captured at call time and re-verified
 /// before every chunk sent.
 pub fn autotype_credentials(username: &str, password: &str, submit: bool) -> Result<(), AutoTypeError> {
+    wait_for_hotkey_modifiers_released();
+
     let target = foreground_window();
     ensure_focus_unchanged(target)?;
 
