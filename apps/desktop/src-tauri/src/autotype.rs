@@ -1,0 +1,192 @@
+//! Global-hotkey auto-type, hardened against the two most realistic attacks
+//! on this feature (ТЗ.md section F):
+//!
+//! - **Focus-stealing**: the foreground window is captured once when
+//!   auto-type is triggered, then re-checked immediately before *every*
+//!   chunk of simulated input. If anything changes focus in between (a
+//!   popup stealing it, a race with the user alt-tabbing), we abort instead
+//!   of typing a password into the wrong window.
+//! - **Naive keylogging**: a plain `SendInput` sequence is exactly what a
+//!   low-level keyboard hook is built to capture in full. KeePass-style
+//!   two-channel obfuscation splits the text between two delivery channels
+//!   — real keystrokes and clipboard paste — so a keylogger that only
+//!   listens on one channel captures an incomplete, out-of-order picture.
+//!   This raises the bar; it does not defeat a keylogger that also
+//!   monitors the clipboard.
+
+use std::thread;
+use std::time::Duration;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_TAB, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+use crate::clipboard;
+
+const INTER_CHUNK_DELAY: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+pub enum AutoTypeError {
+    /// The foreground window changed between capturing the target and
+    /// actually sending input — refuses to type into the wrong place.
+    FocusChanged,
+    Clipboard(String),
+}
+
+impl std::fmt::Display for AutoTypeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AutoTypeError::FocusChanged => write!(f, "target window lost focus; auto-type aborted"),
+            AutoTypeError::Clipboard(e) => write!(f, "clipboard error during auto-type: {e}"),
+        }
+    }
+}
+
+fn foreground_window() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+fn ensure_focus_unchanged(expected: HWND) -> Result<(), AutoTypeError> {
+    if foreground_window() != expected {
+        Err(AutoTypeError::FocusChanged)
+    } else {
+        Ok(())
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn unicode_char_input(ch: u16, key_up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: ch,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send(inputs: &[INPUT]) {
+    unsafe {
+        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Sends a run of real characters via direct `SendInput` (Unicode key
+/// events — layout-independent).
+fn send_real_chars(chars: &[char]) {
+    let mut inputs = Vec::with_capacity(chars.len() * 2);
+    for &ch in chars {
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf) {
+            inputs.push(unicode_char_input(*unit, false));
+            inputs.push(unicode_char_input(*unit, true));
+        }
+    }
+    send(&inputs);
+}
+
+/// Sends one character via the clipboard: set clipboard to just that
+/// character, send Ctrl+V, then immediately overwrite the clipboard again
+/// (not with the auto-clearing `clipboard::copy_secret`, which would leave
+/// a 30s window — the leftover character is overwritten synchronously here
+/// instead).
+fn send_via_clipboard_paste(ch: char) -> Result<(), AutoTypeError> {
+    clipboard::copy_secret(&ch.to_string()).map_err(AutoTypeError::Clipboard)?;
+
+    let ctrl_down = key_input(VK_CONTROL, Default::default());
+    let v_down = key_input(VK_V, Default::default());
+    let v_up = key_input(VK_V, KEYEVENTF_KEYUP);
+    let ctrl_up = key_input(VK_CONTROL, KEYEVENTF_KEYUP);
+    send(&[ctrl_down, v_down, v_up, ctrl_up]);
+
+    thread::sleep(Duration::from_millis(30));
+    let _ = clipboard::clear_clipboard();
+    Ok(())
+}
+
+fn send_tab() {
+    send(&[key_input(VK_TAB, Default::default()), key_input(VK_TAB, KEYEVENTF_KEYUP)]);
+}
+
+fn send_enter() {
+    send(&[key_input(VK_RETURN, Default::default()), key_input(VK_RETURN, KEYEVENTF_KEYUP)]);
+}
+
+/// Two-channel-obfuscated typing of `text`: every 3rd character goes via a
+/// clipboard paste round-trip instead of a direct keystroke, breaking up
+/// what a keystroke-only logger sees into a partial, discontinuous capture.
+fn type_obfuscated(text: &str, target: HWND) -> Result<(), AutoTypeError> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut real_run: Vec<char> = Vec::new();
+
+    for (i, &ch) in chars.iter().enumerate() {
+        ensure_focus_unchanged(target)?;
+
+        if i % 3 == 2 {
+            if !real_run.is_empty() {
+                send_real_chars(&real_run);
+                real_run.clear();
+                thread::sleep(INTER_CHUNK_DELAY);
+                ensure_focus_unchanged(target)?;
+            }
+            send_via_clipboard_paste(ch)?;
+            thread::sleep(INTER_CHUNK_DELAY);
+        } else {
+            real_run.push(ch);
+        }
+    }
+    if !real_run.is_empty() {
+        ensure_focus_unchanged(target)?;
+        send_real_chars(&real_run);
+    }
+    Ok(())
+}
+
+/// Types `username`, Tab, `password`, and (if `submit`) Enter, into whatever
+/// window is currently focused — captured at call time and re-verified
+/// before every chunk sent.
+pub fn autotype_credentials(username: &str, password: &str, submit: bool) -> Result<(), AutoTypeError> {
+    let target = foreground_window();
+    ensure_focus_unchanged(target)?;
+
+    if !username.is_empty() {
+        type_obfuscated(username, target)?;
+        ensure_focus_unchanged(target)?;
+        send_tab();
+        thread::sleep(INTER_CHUNK_DELAY);
+    }
+
+    ensure_focus_unchanged(target)?;
+    type_obfuscated(password, target)?;
+
+    if submit {
+        ensure_focus_unchanged(target)?;
+        send_enter();
+    }
+    Ok(())
+}

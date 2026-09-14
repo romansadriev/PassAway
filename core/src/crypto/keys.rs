@@ -69,3 +69,15 @@ secret_key_type!(
     /// wrap/unwrap code path as the other two methods.
     DeviceKeyMaterial
 );
+
+impl DeviceKeyMaterial {
+    /// Generates fresh random key material to be sealed by a platform
+    /// keystore (DPAPI, Android Keystore) and used to wrap a `VaultKey` for
+    /// device-bound quick-unlock.
+    pub fn generate() -> Self {
+        use rand::{rngs::OsRng, TryRngCore};
+        let mut bytes = [0u8; KEY_LEN];
+        OsRng.try_fill_bytes(&mut bytes).expect("OS CSPRNG failure");
+        Self::new(bytes)
+    }
+}
