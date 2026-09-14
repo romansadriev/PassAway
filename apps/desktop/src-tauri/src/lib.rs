@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tauri::Manager;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 
 use state::AppState;
 
@@ -22,15 +23,20 @@ fn autotype_shortcut() -> Shortcut {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app_handle, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         let app_handle = app_handle.clone();
                         std::thread::spawn(move || {
+                            // The hotkey fires with no window focused on PassAway (the
+                            // whole point is typing into some *other* app), so failures
+                            // here are otherwise invisible — surface them as a toast
+                            // instead of only logging to a console nobody sees.
                             let state = app_handle.state::<AppState>();
                             if let Err(e) = commands::trigger_autotype(state) {
-                                eprintln!("auto-type failed: {e}");
+                                let _ = app_handle.notification().builder().title("Auto-type failed").body(e).show();
                             }
                         });
                     }
@@ -39,6 +45,7 @@ pub fn run() {
         )
         .setup(|app| {
             let vault_dir = app.path().app_data_dir().expect("app data dir must be resolvable").join("vault");
+            println!("vault directory: {}", vault_dir.display());
             app.manage(AppState::new(vault_dir));
 
             // Best-effort: an unavailable/duplicate hotkey shouldn't crash the app.

@@ -32,14 +32,12 @@ pub enum AutoTypeError {
     /// The foreground window changed between capturing the target and
     /// actually sending input — refuses to type into the wrong place.
     FocusChanged,
-    Clipboard(String),
 }
 
 impl std::fmt::Display for AutoTypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AutoTypeError::FocusChanged => write!(f, "target window lost focus; auto-type aborted"),
-            AutoTypeError::Clipboard(e) => write!(f, "clipboard error during auto-type: {e}"),
         }
     }
 }
@@ -115,8 +113,19 @@ fn send_real_chars(chars: &[char]) {
 /// (not with the auto-clearing `clipboard::copy_secret`, which would leave
 /// a 30s window — the leftover character is overwritten synchronously here
 /// instead).
-fn send_via_clipboard_paste(ch: char) -> Result<(), AutoTypeError> {
-    clipboard::copy_secret(&ch.to_string()).map_err(AutoTypeError::Clipboard)?;
+///
+/// The clipboard is shared OS-wide state — Clipboard History and other
+/// clipboard-watching software routinely hold it for a moment right after
+/// any change. `clipboard::copy_secret` already retries the underlying
+/// `OpenClipboard`, but if it *still* can't get the clipboard, degrading to
+/// a direct keystroke for just this one character is far better than
+/// aborting the rest of the credential — obfuscation is a best-effort
+/// hardening layer, not something worth breaking correctness for.
+fn send_via_clipboard_paste(ch: char) {
+    if clipboard::copy_secret(&ch.to_string()).is_err() {
+        send_real_chars(&[ch]);
+        return;
+    }
 
     let ctrl_down = key_input(VK_CONTROL, Default::default());
     let v_down = key_input(VK_V, Default::default());
@@ -126,7 +135,6 @@ fn send_via_clipboard_paste(ch: char) -> Result<(), AutoTypeError> {
 
     thread::sleep(Duration::from_millis(30));
     let _ = clipboard::clear_clipboard();
-    Ok(())
 }
 
 fn send_tab() {
@@ -154,7 +162,7 @@ fn type_obfuscated(text: &str, target: HWND) -> Result<(), AutoTypeError> {
                 thread::sleep(INTER_CHUNK_DELAY);
                 ensure_focus_unchanged(target)?;
             }
-            send_via_clipboard_paste(ch)?;
+            send_via_clipboard_paste(ch);
             thread::sleep(INTER_CHUNK_DELAY);
         } else {
             real_run.push(ch);

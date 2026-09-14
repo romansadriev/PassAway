@@ -463,7 +463,10 @@ pub fn trigger_autotype(state: State<AppState>) -> CmdResult<()> {
     let selection = {
         let session_guard = state.session.lock().unwrap();
         let session = session_guard.as_ref().ok_or("vault is locked")?;
-        session.autotype_selection.clone().ok_or("no item armed for auto-type; select one first")?
+        session
+            .autotype_selection
+            .clone()
+            .ok_or("No item is armed. Open an item and click \"Set for auto-type\" first, then focus the target field and press the hotkey again.")?
     };
     let (username, password) = selection;
     autotype::autotype_credentials(&username, &password, false).map_err(|e| e.to_string())

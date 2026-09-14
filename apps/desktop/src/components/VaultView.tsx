@@ -131,6 +131,12 @@ export function VaultView({ onLocked }: { onLocked: () => void }) {
               </div>
             )}
 
+            {autotypeArmedFor === selectedId && (
+              <p className="muted small">
+                Armed. Switch to the target window, click into the field, then press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+
+                <kbd>\</kbd>.
+              </p>
+            )}
             <div className="button-row">
               <button className="secondary" onClick={() => selectedId && handleSetAutotype(selectedId)}>
                 {autotypeArmedFor === selectedId ? "Armed for auto-type ✓" : "Set for auto-type"}
