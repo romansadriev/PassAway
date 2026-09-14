@@ -1,0 +1,12 @@
+/target
+/apps/desktop/node_modules
+/apps/desktop/dist
+/apps/desktop/src-tauri/target
+/apps/extension/node_modules
+/apps/extension/dist
+/packages/ui/node_modules
+Cargo.lock.bak
+*.db
+*.db-journal
+.env
+.DS_Store
