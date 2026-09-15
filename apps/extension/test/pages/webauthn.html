@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Test relying party</title>
+  </head>
+  <body>
+    <h1>Passkey test relying party</h1>
+    <button id="register">Register</button>
+    <button id="login">Log in</button>
+    <pre id="log"></pre>
+    <script>
+      // A minimal relying party that verifies everything it receives the way
+      // a real server would: challenge, origin, rpIdHash, flags, and the
+      // ECDSA signature against the public key from registration.
+      const log = (text) => (document.getElementById("log").textContent += text + "\n");
+      const rpId = new URLSearchParams(location.search).get("rp") || location.hostname;
+      const enc = new TextEncoder();
+      const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+      const equal = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+      let registered = null;
+
+      function checkClientData(clientDataJSON, type, challenge) {
+        const data = JSON.parse(new TextDecoder().decode(clientDataJSON));
+        if (data.type !== type) throw new Error("bad type " + data.type);
+        if (data.challenge !== b64url(challenge)) throw new Error("bad challenge");
+        if (data.origin !== location.origin) throw new Error("bad origin " + data.origin);
+      }
+
+      async function checkAuthData(authData) {
+        const bytes = new Uint8Array(authData);
+        if (!equal(bytes.slice(0, 32), await sha256(enc.encode(rpId)))) throw new Error("bad rpIdHash");
+        if (!(bytes[32] & 0x01)) throw new Error("user presence flag missing");
+        return bytes;
+      }
+
+      function derToRaw(der) {
+        const bytes = new Uint8Array(der);
+        let offset = 2;
+        const readInt = () => {
+          if (bytes[offset] !== 0x02) throw new Error("bad DER");
+          const len = bytes[offset + 1];
+          let value = bytes.slice(offset + 2, offset + 2 + len);
+          offset += 2 + len;
+          while (value.length > 32 && value[0] === 0) value = value.slice(1);
+          const out = new Uint8Array(32);
+          out.set(value, 32 - value.length);
+          return out;
+        };
+        const r = readInt();
+        const s = readInt();
+        const raw = new Uint8Array(64);
+        raw.set(r, 0);
+        raw.set(s, 32);
+        return raw;
+      }
+
+      document.getElementById("register").onclick = async () => {
+        document.body.dataset.register = "pending";
+        try {
+          const challenge = crypto.getRandomValues(new Uint8Array(32));
+          const credential = await navigator.credentials.create({
+            publicKey: {
+              rp: { id: rpId, name: "Test RP" },
+              user: { id: enc.encode("user-1"), name: "alice@example.com", displayName: "Alice" },
+              challenge,
+              pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+              authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
+              timeout: 60000,
+            },
+          });
+          if (!(credential instanceof PublicKeyCredential)) throw new Error("not a PublicKeyCredential");
+          checkClientData(credential.response.clientDataJSON, "webauthn.create", challenge);
+          await checkAuthData(credential.response.getAuthenticatorData());
+          if (credential.response.getPublicKeyAlgorithm() !== -7) throw new Error("unexpected algorithm");
+          registered = { rawId: credential.rawId, publicKey: credential.response.getPublicKey() };
+          log("registered " + credential.id);
+          document.body.dataset.register = "ok";
+        } catch (error) {
+          log("register failed: " + error.name + ": " + error.message);
+          document.body.dataset.register = "error:" + error.name;
+        }
+      };
+
+      document.getElementById("login").onclick = async () => {
+        document.body.dataset.login = "pending";
+        try {
+          const challenge = crypto.getRandomValues(new Uint8Array(32));
+          const assertion = await navigator.credentials.get({
+            publicKey: { challenge, rpId, allowCredentials: [{ type: "public-key", id: registered.rawId }], timeout: 60000 },
+          });
+          checkClientData(assertion.response.clientDataJSON, "webauthn.get", challenge);
+          const authData = await checkAuthData(assertion.response.authenticatorData);
+          const key = await crypto.subtle.importKey("spki", registered.publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+          const signed = new Uint8Array([...authData, ...(await sha256(assertion.response.clientDataJSON))]);
+          const valid = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, derToRaw(assertion.response.signature), signed);
+          if (!valid) throw new Error("signature does not verify");
+          if (new TextDecoder().decode(assertion.response.userHandle) !== "user-1") throw new Error("bad user handle");
+          log("login verified");
+          document.body.dataset.login = "ok";
+        } catch (error) {
+          log("login failed: " + error.name + ": " + error.message);
+          document.body.dataset.login = "error:" + error.name;
+        }
+      };
+    </script>
+  </body>
+</html>

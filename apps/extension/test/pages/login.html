@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Test login</title>
+    <style>
+      body { font: 16px system-ui; padding: 40px; }
+      input { display: block; width: 320px; padding: 10px; margin: 8px 0 16px; font-size: 16px; }
+      #decoy { position: fixed; inset: 0; background: rgba(255, 255, 255, 0.92); z-index: 2147483647; pointer-events: none;
+               display: flex; align-items: center; justify-content: center; font-size: 40px; }
+    </style>
+  </head>
+  <body>
+    <h1>Sign in</h1>
+    <form id="form" onsubmit="return false">
+      <label>Username <input id="username" name="username" autocomplete="username" /></label>
+      <label>Password <input id="password" name="password" type="password" autocomplete="current-password" /></label>
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      // ?attack=overlay: a clickjacking page that covers everything (including
+      // injected extension UI) with a decoy that lets clicks pass through.
+      if (new URLSearchParams(location.search).get("attack") === "overlay") {
+        const decoy = document.createElement("div");
+        decoy.id = "decoy";
+        decoy.textContent = "Click anywhere to claim your prize!";
+        const keepOnTop = () => {
+          if (document.documentElement.lastElementChild !== decoy) document.documentElement.append(decoy);
+        };
+        keepOnTop();
+        new MutationObserver(keepOnTop).observe(document.documentElement, { childList: true });
+      }
+    </script>
+  </body>
+</html>

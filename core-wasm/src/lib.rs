@@ -12,7 +12,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use js_sys::{Function, Promise};
+use passaway_core::crypto::cipher;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
@@ -23,6 +26,8 @@ use passaway_core::generator::{self, PasswordPolicy};
 use passaway_core::sync::auth::{self, AuthSession, GoogleCredential};
 use passaway_core::sync::{FirebaseConfig, FirestoreRemote, HttpRequest, HttpResponse, HttpTransport, Remote, RemoteMeta};
 use passaway_core::vault::{MemoryStore, VaultMeta};
+
+const LOCAL_SECRET_AAD: &[u8] = b"passaway.extension.local-secret.v1";
 
 fn js_error(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
@@ -181,6 +186,30 @@ impl WasmVault {
         self.with(|v| v.delete(id))
     }
 
+    /// Encrypts a small extension-local secret (the Firebase refresh token)
+    /// under the vault key, so nothing usable sits in `chrome.storage.local`
+    /// while the vault is locked.
+    #[wasm_bindgen(js_name = sealLocalSecret)]
+    pub fn seal_local_secret(&self, plaintext: &str) -> Result<String, JsError> {
+        let vault = self.inner.try_borrow().map_err(|_| JsError::new("vault is busy"))?;
+        let blob = cipher::encrypt(vault.vault_key().expose(), plaintext.as_bytes(), LOCAL_SECRET_AAD).map_err(js_error)?;
+        let mut bytes = blob.nonce;
+        bytes.extend_from_slice(&blob.ciphertext);
+        Ok(STANDARD.encode(bytes))
+    }
+
+    #[wasm_bindgen(js_name = openLocalSecret)]
+    pub fn open_local_secret(&self, sealed: &str) -> Result<String, JsError> {
+        let vault = self.inner.try_borrow().map_err(|_| JsError::new("vault is busy"))?;
+        let bytes = STANDARD.decode(sealed).map_err(js_error)?;
+        if bytes.len() < cipher::NONCE_LEN {
+            return Err(JsError::new("sealed secret is corrupted"));
+        }
+        let (nonce, ciphertext) = bytes.split_at(cipher::NONCE_LEN);
+        let plaintext = cipher::decrypt(vault.vault_key().expose(), nonce, ciphertext, LOCAL_SECRET_AAD).map_err(js_error)?;
+        String::from_utf8(plaintext).map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = matchLogins)]
     pub fn match_logins(&self, page_url: &str) -> Result<String, JsError> {
         to_json(&self.with(|v| v.match_logins(page_url))?)
@@ -302,6 +331,24 @@ pub fn generate_password(length: usize, lowercase: bool, uppercase: bool, digits
 #[wasm_bindgen(js_name = generatePassphrase)]
 pub fn generate_passphrase(words: usize) -> String {
     generator::generate_passphrase(words.clamp(3, 20), "-")
+}
+
+/// Checks a WebAuthn request against the calling origin *before* any UI is
+/// shown. `kind` is `"create"` or `"get"`. Returns the effective rp_id.
+#[wasm_bindgen(js_name = validatePasskeyRequest)]
+pub fn validate_passkey_request(kind: &str, options_json: &str, origin: &str) -> Result<String, JsError> {
+    use passaway_core::app::webauthn;
+    let requested = match kind {
+        "create" => webauthn::parse::<webauthn::CreationOptions>(options_json).map_err(js_error)?.rp.id,
+        "get" => webauthn::parse::<webauthn::RequestOptions>(options_json).map_err(js_error)?.rp_id,
+        _ => return Err(JsError::new("unknown WebAuthn ceremony")),
+    };
+    let rp_id = match requested.filter(|id| !id.is_empty()) {
+        Some(id) => id.to_ascii_lowercase(),
+        None => webauthn::origin_host(origin).map_err(js_error)?,
+    };
+    passaway_core::passkey::validate_rp_id(origin, &rp_id).map_err(js_error)?;
+    Ok(rp_id)
 }
 
 /// `true` if `page_url` may be offered a login saved for `saved_url`.

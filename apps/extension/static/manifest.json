@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "PassAway",
+  "version": "0.1.0",
+  "description": "PassAway password manager: autofill, 2FA codes and passkeys from your end-to-end encrypted vault.",
+  "minimum_chrome_version": "120",
+  "icons": { "32": "icons/32.png", "128": "icons/128.png" },
+  "action": { "default_popup": "popup.html", "default_icon": { "32": "icons/32.png" }, "default_title": "PassAway" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["storage", "alarms", "idle", "identity", "offscreen", "clipboardWrite"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["page-webauthn.js"],
+      "all_frames": false,
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'none'"
+  }
+}

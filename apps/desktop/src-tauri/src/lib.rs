@@ -48,7 +48,12 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().expect("app data dir must be resolvable");
+            // PASSAWAY_DATA_DIR lets tests (and a portable install) use a
+            // separate folder instead of %APPDATA%\com.passaway.desktop.
+            let data_dir = match std::env::var_os("PASSAWAY_DATA_DIR") {
+                Some(dir) => std::path::PathBuf::from(dir),
+                None => app.path().app_data_dir().expect("app data dir must be resolvable"),
+            };
             app.manage(AppState::new(data_dir));
 
             // Best-effort: an unavailable/duplicate hotkey shouldn't crash the app.

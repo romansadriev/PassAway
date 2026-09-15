@@ -1,0 +1,289 @@
+:root {
+  --bg: #ffffff;
+  --surface: #f4f5f7;
+  --border: #dfe2e8;
+  --text: #1c1e24;
+  --muted: #6b7280;
+  --accent: #3b5bdb;
+  --accent-text: #ffffff;
+  --accent-soft: #e7ecff;
+  --danger: #c92a2a;
+  --danger-soft: #fdecec;
+  --ok: #2b8a3e;
+  --ok-soft: #e6f6ea;
+  color-scheme: light;
+  font: 14px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1d23;
+    --surface: #252830;
+    --border: #363a46;
+    --text: #e8eaf0;
+    --muted: #9aa1ae;
+    --accent: #7c93ff;
+    --accent-text: #0e1020;
+    --accent-soft: #283052;
+    --danger: #ff8787;
+    --danger-soft: #3a2126;
+    --ok: #69db7c;
+    --ok-soft: #1d3325;
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  width: 380px;
+  min-height: 480px;
+  background: var(--bg);
+}
+
+body.window {
+  width: auto;
+}
+
+main {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+h1 {
+  font-size: 17px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 14px;
+  margin: 6px 0 0;
+}
+
+p {
+  margin: 0;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+button {
+  font: inherit;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: var(--accent);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button.secondary {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+button.link {
+  background: none;
+  color: var(--accent);
+  padding: 2px 0;
+}
+
+button.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+input,
+textarea,
+select {
+  font: inherit;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+textarea {
+  resize: vertical;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 500;
+}
+
+form,
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.row > input {
+  flex: 1;
+}
+
+.spread {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.error {
+  background: var(--danger-soft);
+  color: var(--danger);
+  padding: 7px 9px;
+  border-radius: 8px;
+}
+
+.success {
+  background: var(--ok-soft);
+  color: var(--ok);
+  padding: 7px 9px;
+  border-radius: 8px;
+}
+
+.notice {
+  background: var(--accent-soft);
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  background: none;
+  color: inherit;
+  text-align: left;
+  width: 100%;
+  border: 0;
+}
+
+.entry:hover {
+  background: var(--surface);
+}
+
+.entry .text {
+  flex: 1;
+  min-width: 0;
+}
+
+.entry .title,
+.entry .sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.entry .title {
+  font-weight: 600;
+}
+
+.entry .sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.field .label {
+  width: 72px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.field .value {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.mono {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge.warn {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.words {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style-position: inside;
+}
+
+.words li {
+  background: var(--surface);
+  border-radius: 6px;
+  padding: 5px 6px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.site {
+  font-weight: 700;
+  word-break: break-all;
+}
