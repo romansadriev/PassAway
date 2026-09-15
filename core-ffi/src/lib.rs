@@ -402,6 +402,12 @@ impl PassAwayVault {
         serde_json::to_string(&items).map_err(failed)
     }
 
+    /// Counts and settings for a bug report; no item contents.
+    pub fn diagnostics(&self) -> Result<String> {
+        let report = self.with_vault(|v| v.diagnostics())?;
+        serde_json::to_string(&report).map_err(failed)
+    }
+
     pub fn get_item(&self, id: String) -> Result<String> {
         let item = self.with_vault(|v| v.get(&id))?;
         serde_json::to_string(&item).map_err(failed)

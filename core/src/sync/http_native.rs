@@ -31,6 +31,7 @@ impl UreqTransport {
 
 impl HttpTransport for UreqTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+        super::firestore::check_egress(&request.url)?;
         let result = match request.method {
             "GET" | "DELETE" => {
                 let mut builder = if request.method == "GET" {

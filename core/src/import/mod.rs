@@ -16,11 +16,18 @@ pub use bitwarden::import_bitwarden_json;
 pub use csv_generic::import_csv;
 pub use keepass::import_keepass_xml;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ImportReport {
     pub items: Vec<VaultItem>,
     /// Human-readable reasons for entries that were not imported.
     pub skipped: Vec<String>,
+}
+
+/// Counts only: skip reasons can name entries from the imported file.
+impl std::fmt::Debug for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportReport").field("items", &self.items.len()).field("skipped", &self.skipped.len()).finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -91,5 +98,16 @@ mod tests {
         assert!(matches!(import_auto("{\"encrypted\": true}"), Err(ImportError::EncryptedExport)));
         assert!(import_auto("name,url,username,password\nx,https://x.com,u,p\n").unwrap().items.len() == 1);
         assert!(import_auto("\u{feff}<?xml version=\"1.0\"?><KeePassFile><Root></Root></KeePassFile>").is_ok());
+    }
+
+    #[test]
+    fn malformed_files_are_reported_without_quoting_them() {
+        let secret = "hunter2-Secret";
+        let json = import_auto(&format!(r#"{{"encrypted": "{secret}"}}"#)).unwrap_err();
+        let xml = import_auto(&format!("<?xml version=\"1.0\"?><KeePassFile>&{secret};</KeePassFile>")).unwrap_err();
+        for error in [json, xml] {
+            assert!(matches!(error, ImportError::Malformed(_)), "{error}");
+            assert!(!error.to_string().contains(secret), "{error}");
+        }
     }
 }

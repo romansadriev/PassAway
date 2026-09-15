@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{FirebaseConfig, HttpRequest, HttpTransport, SyncError};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSession {
     pub uid: String,
     pub email: Option<String>,
@@ -19,6 +19,13 @@ pub struct AuthSession {
     pub refresh_token: String,
     /// Unix seconds.
     pub expires_at: i64,
+}
+
+/// Never prints the tokens or the e-mail address.
+impl std::fmt::Debug for AuthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSession").field("uid", &self.uid).field("expires_at", &self.expires_at).finish_non_exhaustive()
+    }
 }
 
 impl AuthSession {
@@ -35,6 +42,7 @@ pub enum GoogleCredential<'a> {
 }
 
 async fn post_json<T: HttpTransport>(transport: &T, url: String, body: Value) -> Result<Value, SyncError> {
+    super::firestore::check_egress(&url).map_err(SyncError::Network)?;
     let response = transport
         .send(HttpRequest {
             method: "POST",
@@ -132,10 +140,12 @@ pub async fn refresh_session<T: HttpTransport>(
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", &session.refresh_token)
         .finish();
+    let url = format!("{}?key={}", config.secure_token_url(), config.api_key);
+    super::firestore::check_egress(&url).map_err(SyncError::Network)?;
     let response = transport
         .send(HttpRequest {
             method: "POST",
-            url: format!("{}?key={}", config.secure_token_url(), config.api_key),
+            url,
             headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
             body: Some(body),
         })

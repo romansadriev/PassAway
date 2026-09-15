@@ -533,6 +533,15 @@ function settingsScreen(status: Status) {
   const signOut = h("button", { type: "button", class: "secondary" }, "Sign out");
   signOut.addEventListener("click", () => busy(signOut, errors, async () => { await send({ type: "signOut" }); await start(); }));
 
+  const reportArea = h("div", { class: "stack" });
+  const reportButton = h("button", { type: "button", class: "secondary" }, "Show diagnostic report");
+  reportButton.addEventListener("click", () =>
+    busy(reportButton, errors, async () => {
+      const report = await send<string>({ type: "diagnostics" });
+      reportArea.replaceChildren(h("pre", { class: "small", style: "white-space: pre-wrap; word-break: break-word" }, report), copyButton(report, "Copy report"));
+    }),
+  );
+
   const syncSection = !status.sync.configured
     ? syncConfigBlock()
     : status.sync.signedIn
@@ -557,6 +566,14 @@ function settingsScreen(status: Status) {
     fileInput,
     h("h2", {}, "Backup"),
     exportButton,
+    h("h2", {}, "Diagnostics"),
+    h(
+      "p",
+      { class: "muted small" },
+      "Found a bug? Share this report instead of screenshots: versions, settings, item counts and sync errors — never your passwords, item names, usernames, URLs or notes. Nobody helping you ever needs your master password or recovery words.",
+    ),
+    reportButton,
+    reportArea,
     success,
     errors.box,
   );

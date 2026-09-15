@@ -95,6 +95,20 @@ pub struct SyncOutcome {
     pub password_changed_elsewhere: bool,
 }
 
+/// See [`Vault::diagnostics`]. Safe to show to anyone helping with a bug.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Diagnostics {
+    pub core_version: &'static str,
+    pub logins: usize,
+    pub notes: usize,
+    pub cards: usize,
+    pub passkeys: usize,
+    pub unreadable_items: usize,
+    pub kdf_profile: String,
+    pub unlock_methods: Vec<String>,
+    pub metadata_authenticated: bool,
+}
+
 /// Who is asking for a passkey operation.
 pub enum Caller<'a> {
     /// A web page; `origin` as reported by the browser (never by the page).
@@ -229,6 +243,28 @@ impl<S: ItemStore> Vault<S> {
 
     pub fn vault_key(&self) -> &VaultKey {
         &self.vault_key
+    }
+
+    /// Facts for a bug report: counts and settings only, never titles,
+    /// usernames, URLs, passwords or any other item content.
+    pub fn diagnostics(&self) -> Result<Diagnostics, AppError> {
+        let mut report = Diagnostics {
+            core_version: env!("CARGO_PKG_VERSION"),
+            kdf_profile: format!("{:?}", self.meta.kdf_params.profile),
+            unlock_methods: self.meta.wrapped_keys.iter().map(|w| format!("{:?}", w.method)).collect(),
+            metadata_authenticated: self.meta.meta_mac.is_some() && self.meta.verify_mac(&self.vault_key),
+            ..Diagnostics::default()
+        };
+        for sealed in self.store.list_active()? {
+            match vault::unseal_item(&self.vault_key, &sealed).ok().and_then(|record| record.item) {
+                Some(VaultItem::Login { .. }) => report.logins += 1,
+                Some(VaultItem::Note { .. }) => report.notes += 1,
+                Some(VaultItem::Card { .. }) => report.cards += 1,
+                Some(VaultItem::Passkey { .. }) => report.passkeys += 1,
+                None => report.unreadable_items += 1,
+            }
+        }
+        Ok(report)
     }
 
     fn record(&self, id: &str) -> Result<VaultRecord, AppError> {

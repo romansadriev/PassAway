@@ -26,3 +26,5 @@ Cargo.lock.bak
 /apps/android/keystore.properties
 *.jks
 /apps/android/.kotlin/
+/.claude/scheduled_tasks.lock
+/.claude/settings.local.json

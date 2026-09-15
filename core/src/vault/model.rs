@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum VaultItem {
     Login {
@@ -42,6 +42,25 @@ pub enum VaultItem {
         username: Option<String>,
         created_at: i64,
     },
+}
+
+impl VaultItem {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            VaultItem::Login { .. } => "Login",
+            VaultItem::Note { .. } => "Note",
+            VaultItem::Card { .. } => "Card",
+            VaultItem::Passkey { .. } => "Passkey",
+        }
+    }
+}
+
+/// Only the kind: `{:?}` in a log line, panic or error message must never
+/// print a password, note, card number or key.
+impl std::fmt::Debug for VaultItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(self.kind_name()).finish_non_exhaustive()
+    }
 }
 
 /// The plaintext, in-memory form of one vault entry plus its sync metadata.
@@ -107,4 +126,48 @@ pub struct SealedItem {
 
 fn now_unix() -> i64 {
     crate::clock::now_unix()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_contains_item_contents() {
+        let secret = "s3cret-Value-42";
+        let items = [
+            VaultItem::Login {
+                title: secret.into(),
+                username: secret.into(),
+                password: secret.into(),
+                url: Some(secret.into()),
+                totp_secret: Some(secret.into()),
+                notes: Some(secret.into()),
+            },
+            VaultItem::Note { title: secret.into(), content: secret.into() },
+            VaultItem::Card {
+                title: secret.into(),
+                cardholder_name: secret.into(),
+                number: secret.into(),
+                expiry: secret.into(),
+                cvv: secret.into(),
+                notes: Some(secret.into()),
+            },
+            VaultItem::Passkey {
+                rp_id: secret.into(),
+                user_handle: secret.as_bytes().to_vec(),
+                credential_id: secret.as_bytes().to_vec(),
+                private_key: secret.as_bytes().to_vec(),
+                username: Some(secret.into()),
+                created_at: 0,
+            },
+        ];
+        for item in items {
+            let record = VaultRecord::new(item);
+            for text in [format!("{record:?}"), format!("{record:#?}")] {
+                assert!(!text.contains(secret), "{text}");
+                assert!(!text.contains("115, 51, 99"), "byte form leaked: {text}");
+            }
+        }
+    }
 }

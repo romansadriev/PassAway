@@ -5,7 +5,8 @@ use super::{non_empty, ImportError, ImportReport};
 use crate::vault::VaultItem;
 
 pub fn import_keepass_xml(content: &str) -> Result<ImportReport, ImportError> {
-    let doc = roxmltree::Document::parse(content).map_err(|e| ImportError::Malformed(e.to_string()))?;
+    // Position only: parser messages can quote the file, which is full of passwords.
+    let doc = roxmltree::Document::parse(content).map_err(|e| ImportError::Malformed(format!("invalid XML at {}", e.pos())))?;
     let root_el = doc.root_element();
     if root_el.tag_name().name() != "KeePassFile" {
         return Err(ImportError::UnknownFormat);

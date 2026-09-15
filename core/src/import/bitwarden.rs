@@ -88,7 +88,8 @@ const TYPE_CARD: u8 = 3;
 const TYPE_IDENTITY: u8 = 4;
 
 pub fn import_bitwarden_json(content: &str) -> Result<ImportReport, ImportError> {
-    let export: Export = serde_json::from_str(content).map_err(|e| ImportError::Malformed(e.to_string()))?;
+    // serde_json quotes offending values ("invalid type: string \"hunter2\""): position only.
+    let export: Export = serde_json::from_str(content).map_err(|e| ImportError::Malformed(crate::error::redacted_json_error(&e)))?;
     if export.encrypted {
         return Err(ImportError::EncryptedExport);
     }

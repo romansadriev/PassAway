@@ -1,6 +1,7 @@
 mod autotype;
 mod clipboard;
 mod commands;
+mod devguard;
 mod dpapi;
 mod oauth;
 mod profiles;
@@ -8,6 +9,8 @@ mod state;
 mod sync_service;
 mod workstation;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{Emitter, Manager};
@@ -25,6 +28,8 @@ fn autotype_shortcut() -> Shortcut {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any webview exists: no debugging hooks unless this is a test run.
+    let test_mode = devguard::prepare();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -57,14 +62,14 @@ pub fn run() {
                 })
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             // PASSAWAY_DATA_DIR lets tests (and a portable install) use a
             // separate folder instead of %APPDATA%\com.passaway.desktop.
             let data_dir = match std::env::var_os("PASSAWAY_DATA_DIR") {
                 Some(dir) => std::path::PathBuf::from(dir),
                 None => app.path().app_data_dir().expect("app data dir must be resolvable"),
             };
-            app.manage(AppState::new(data_dir));
+            app.manage(AppState::new(data_dir, test_mode));
 
             // Best-effort: an unavailable/duplicate hotkey shouldn't crash the app.
             if let Err(e) = app.global_shortcut().register(autotype_shortcut()) {
@@ -73,9 +78,16 @@ pub fn run() {
 
             // Auto-lock watchdog: after inactivity, and immediately when the
             // Windows session is locked (ТЗ.md section A).
+            // Also keeps the window out of screenshots and screen sharing,
+            // retrying until the window exists.
             let handle = app.handle().clone();
+            let capture_excluded = Arc::new(AtomicBool::new(false));
             std::thread::spawn(move || loop {
                 std::thread::sleep(BACKGROUND_TICK);
+                if !capture_excluded.load(Ordering::Relaxed) {
+                    let (app, done) = (handle.clone(), capture_excluded.clone());
+                    let _ = handle.run_on_main_thread(move || done.store(devguard::exclude_from_capture(&app), Ordering::Relaxed));
+                }
                 let state = handle.state::<AppState>();
                 let session_locked = state.is_unlocked() && workstation::is_locked();
                 if session_locked {
@@ -139,6 +151,7 @@ pub fn run() {
             commands::sign_in,
             commands::merge_local_vault,
             commands::sign_out,
+            commands::diagnostic_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

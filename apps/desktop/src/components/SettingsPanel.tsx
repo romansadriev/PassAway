@@ -3,13 +3,14 @@ import { api, type AppStatus, errorMessage, type ImportSummary } from "../api";
 import { Modal, PasswordField } from "./Common";
 import { SyncPanel } from "./SyncPanel";
 
-export type SettingsTab = "security" | "sync" | "data" | "autotype";
+export type SettingsTab = "security" | "sync" | "data" | "autotype" | "diagnostics";
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "security", label: "Security" },
   { id: "sync", label: "Sync" },
   { id: "data", label: "Import & backup" },
   { id: "autotype", label: "Auto-type" },
+  { id: "diagnostics", label: "Diagnostics" },
 ];
 
 const TIMEOUT_OPTIONS = [
@@ -44,6 +45,7 @@ export function SettingsPanel({
       {tab === "sync" && <SyncPanel status={status} onStatusChange={onStatusChange} />}
       {tab === "data" && <DataSettings />}
       {tab === "autotype" && <AutotypeHelp />}
+      {tab === "diagnostics" && <DiagnosticsPanel />}
     </Modal>
   );
 }
@@ -264,6 +266,54 @@ function DataSettings() {
           </ul>
         </details>
       )}
+      {error && <div className="error">{error}</div>}
+    </div>
+  );
+}
+
+function DiagnosticsPanel() {
+  const [report, setReport] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  async function show() {
+    setError(null);
+    setCopied(false);
+    try {
+      setReport(await api.diagnosticReport());
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <div className="stack">
+      <p>
+        Found a bug? Share this report instead of screenshots. It lists versions, settings, item counts and sync errors — never
+        your master password, recovery words, item names, usernames, passwords, URLs or notes.
+      </p>
+      <p className="muted small">
+        Nobody helping you — support, a developer or an AI assistant — ever needs your master password, recovery words or a
+        password from the vault. PassAway's window is hidden from screenshots and screen sharing for the same reason.
+      </p>
+      <div className="button-row left">
+        <button type="button" onClick={show}>
+          {report ? "Refresh report" : "Show report"}
+        </button>
+        {report && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={async () => {
+              await api.copyToClipboard(report);
+              setCopied(true);
+            }}
+          >
+            {copied ? "Copied" : "Copy"}
+          </button>
+        )}
+      </div>
+      {report && <textarea readOnly rows={16} value={report} style={{ fontFamily: "monospace", width: "100%" }} />}
       {error && <div className="error">{error}</div>}
     </div>
   );

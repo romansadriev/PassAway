@@ -26,7 +26,7 @@ const PAGE_SIZE: u32 = 300;
 /// project (the same values Firebase puts in `google-services.json` /
 /// the web config snippet). The API key only identifies the project;
 /// access control is Firebase Auth + `firestore.rules`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirebaseConfig {
     pub project_id: String,
     pub api_key: String,
@@ -109,7 +109,82 @@ impl FirebaseConfig {
     }
 }
 
+/// Keys and OAuth client values stay out of logs.
+impl std::fmt::Debug for FirebaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirebaseConfig")
+            .field("project_id", &self.project_id)
+            .field("emulator_host", &self.emulator_host)
+            .field("emulator_firestore_port", &self.emulator_firestore_port)
+            .field("emulator_auth_port", &self.emulator_auth_port)
+            .finish_non_exhaustive()
+    }
+}
+
 const ALLOWED_EMULATOR_HOSTS: [&str; 5] = ["127.0.0.1", "localhost", "::1", "[::1]", "10.0.2.2"];
+
+/// Every host PassAway may send a request to: Firebase Auth, Firestore and
+/// Google's OAuth token endpoint over HTTPS, and plain HTTP only to the local
+/// emulators. Checked before each request on every platform, so neither a
+/// bug nor a tampered config can send tokens or vault data anywhere else.
+const ALLOWED_HTTPS_HOSTS: [&str; 4] = [
+    "firestore.googleapis.com",
+    "identitytoolkit.googleapis.com",
+    "securetoken.googleapis.com",
+    "oauth2.googleapis.com",
+];
+
+pub fn check_egress(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "blocked a request with an invalid URL".to_string())?;
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && match parsed.scheme() {
+            "https" => ALLOWED_HTTPS_HOSTS.contains(&host) && parsed.port().is_none(),
+            "http" => ALLOWED_EMULATOR_HOSTS.contains(&host),
+            _ => false,
+        };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!("blocked a request to {host}: not on PassAway's network allowlist"))
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::check_egress;
+
+    #[test]
+    fn only_firebase_and_local_emulators_are_reachable() {
+        for allowed in [
+            "https://firestore.googleapis.com/v1/projects/p/databases/(default)/documents:commit",
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=k",
+            "https://securetoken.googleapis.com/v1/token?key=k",
+            "https://oauth2.googleapis.com/token",
+            "https://FIRESTORE.googleapis.com:443/v1",
+            "http://127.0.0.1:8085/v1",
+            "http://localhost:9099/identitytoolkit.googleapis.com/v1",
+            "http://10.0.2.2:8085/v1",
+            "http://[::1]:8085/v1",
+        ] {
+            assert!(check_egress(allowed).is_ok(), "{allowed}");
+        }
+        for blocked in [
+            "http://firestore.googleapis.com/v1",
+            "https://firestore.googleapis.com.evil.example/v1",
+            "https://evil.example/token",
+            "https://googleapis.com/v1",
+            "https://user:pw@securetoken.googleapis.com/v1/token",
+            "https://firestore.googleapis.com:8443/v1",
+            "http://192.168.1.10:8085/v1",
+            "ftp://127.0.0.1/",
+            "not a url",
+        ] {
+            assert!(check_egress(blocked).is_err(), "{blocked}");
+        }
+    }
+}
 
 /// Firebase uids are opaque alphanumeric strings; anything else must never be
 /// spliced into a document path.
@@ -161,6 +236,7 @@ impl<'a, T: HttpTransport> FirestoreRemote<'a, T> {
             ],
             body: body.map(|b| b.to_string()),
         };
+        check_egress(&request.url).map_err(SyncError::Network)?;
         let response = self.transport.send(request).await.map_err(SyncError::Network)?;
         if response.status == 401 {
             return Err(SyncError::Unauthenticated);

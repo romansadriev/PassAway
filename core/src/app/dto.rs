@@ -10,7 +10,7 @@ use super::AppError;
 use crate::totp::TotpConfig;
 use crate::vault::VaultItem;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemInput {
     Login {
@@ -91,7 +91,7 @@ impl ItemInput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
     pub kind: String,
@@ -126,7 +126,7 @@ impl ItemSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemDetail {
     Login {
@@ -202,7 +202,7 @@ impl ItemDetail {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginMatch {
     pub id: String,
     pub title: String,
@@ -212,7 +212,7 @@ pub struct LoginMatch {
     pub exact: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSummary {
     pub imported: usize,
     /// Entries identical to an item already in the vault (not re-added).
@@ -220,12 +220,67 @@ pub struct ImportSummary {
     pub skipped: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyCandidate {
     pub id: String,
     pub rp_id: String,
     pub username: Option<String>,
     pub credential_id: String,
+}
+
+// Debug shows ids, kinds and flags only. These types carry passwords, notes,
+// titles and usernames, which must never reach a log line, panic message or
+// error report.
+
+impl std::fmt::Debug for ItemInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            ItemInput::Login { .. } => "Login",
+            ItemInput::Note { .. } => "Note",
+            ItemInput::Card { .. } => "Card",
+        };
+        f.debug_struct(kind).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ItemDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, id) = match self {
+            ItemDetail::Login { id, .. } => ("Login", id),
+            ItemDetail::Note { id, .. } => ("Note", id),
+            ItemDetail::Card { id, .. } => ("Card", id),
+            ItemDetail::Passkey { id, .. } => ("Passkey", id),
+        };
+        f.debug_struct(kind).field("id", id).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ItemSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemSummary").field("id", &self.id).field("kind", &self.kind).field("has_totp", &self.has_totp).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for LoginMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginMatch").field("id", &self.id).field("exact", &self.exact).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ImportSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportSummary")
+            .field("imported", &self.imported)
+            .field("duplicates", &self.duplicates)
+            .field("skipped", &self.skipped.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PasskeyCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyCandidate").field("id", &self.id).finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -270,5 +325,50 @@ mod tests {
             notes: None,
         };
         assert_eq!(ItemSummary::from_item("id".into(), 0, &card).subtitle, "•••• 1234");
+    }
+
+    #[test]
+    fn debug_output_never_contains_user_data() {
+        let secret = "s3cret-Value-42";
+        let input = ItemInput::Login {
+            title: secret.into(),
+            username: secret.into(),
+            password: secret.into(),
+            url: Some(secret.into()),
+            totp_secret: Some(secret.into()),
+            notes: Some(secret.into()),
+        };
+        let detail = ItemDetail::Card {
+            id: "id".into(),
+            title: secret.into(),
+            cardholder_name: secret.into(),
+            number: secret.into(),
+            expiry: secret.into(),
+            cvv: secret.into(),
+            notes: Some(secret.into()),
+            updated_at: 0,
+        };
+        let summary = ItemSummary {
+            id: "id".into(),
+            kind: "login".into(),
+            title: secret.into(),
+            subtitle: secret.into(),
+            url: Some(secret.into()),
+            has_totp: true,
+            updated_at: 0,
+        };
+        let matched = LoginMatch { id: "id".into(), title: secret.into(), username: secret.into(), url: Some(secret.into()), exact: true };
+        let candidate = PasskeyCandidate { id: "id".into(), rp_id: secret.into(), username: Some(secret.into()), credential_id: secret.into() };
+        let import = ImportSummary { imported: 1, duplicates: 0, skipped: vec![secret.into()] };
+        for text in [
+            format!("{input:?}"),
+            format!("{detail:#?}"),
+            format!("{summary:?}"),
+            format!("{matched:?}"),
+            format!("{candidate:?}"),
+            format!("{import:?}"),
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
     }
 }

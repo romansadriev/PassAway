@@ -31,6 +31,7 @@ pub type CmdResult<T> = Result<T, String>;
 const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
 const QUICK_UNLOCK_SHARED: &str = "Quick unlock is turned off because more than one vault profile lives in this Windows account: \
      Windows (DPAPI) can't keep them apart. Use a separate Windows account per person to enable it.";
+const QUICK_UNLOCK_TEST_MODE: &str = "Quick unlock is unavailable when PassAway runs with a custom data folder (PASSAWAY_DATA_DIR).";
 
 fn err(e: impl Display) -> String {
     e.to_string()
@@ -98,7 +99,7 @@ pub struct AppStatus {
 }
 
 fn quick_unlock_enabled(state: &AppState, profile: &str) -> bool {
-    state.profiles.quick_unlock_isolated() && state.profiles.device_key_path(profile).is_ok_and(|p| p.exists())
+    !state.test_mode && state.profiles.quick_unlock_isolated() && state.profiles.device_key_path(profile).is_ok_and(|p| p.exists())
 }
 
 #[tauri::command]
@@ -279,6 +280,9 @@ pub fn set_auto_lock_seconds(seconds: u64, state: State<AppState>) {
 
 #[tauri::command]
 pub fn enable_quick_unlock(state: State<AppState>) -> CmdResult<()> {
+    if state.test_mode {
+        return Err(QUICK_UNLOCK_TEST_MODE.into());
+    }
     if !state.profiles.quick_unlock_isolated() {
         return Err(QUICK_UNLOCK_SHARED.into());
     }
@@ -315,6 +319,11 @@ pub fn disable_quick_unlock(state: State<AppState>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn quick_unlock(app: AppHandle) -> CmdResult<()> {
     blocking(&app, |state| {
+        // A vault folder copied elsewhere (test mode) must still need the
+        // master password, even though DPAPI would decrypt its device key.
+        if state.test_mode {
+            return Err(QUICK_UNLOCK_TEST_MODE.into());
+        }
         if !state.profiles.quick_unlock_isolated() {
             return Err(QUICK_UNLOCK_SHARED.into());
         }
@@ -488,6 +497,67 @@ pub fn sync_now(state: State<AppState>) {
 #[tauri::command]
 pub fn dismiss_sync_notices(state: State<AppState>) {
     state.sync.dismiss_conflicts();
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+/// Plain-text bug report: versions, settings, counts and sync state. Built
+/// from non-secret fields only (no e-mail, profile names or item contents),
+/// so users can share it with support or an AI assistant instead of
+/// screenshots.
+#[tauri::command]
+pub fn diagnostic_report(state: State<AppState>) -> String {
+    let active = state.active_profile();
+    let profiles = state.profiles.list();
+    let config = sync_service::load_config(&state);
+    let sync = state.sync.status();
+    let now = passaway_core::clock::now_unix();
+    let mut lines = vec![
+        "PassAway diagnostic report (no passwords, item names, usernames, URLs or notes)".to_string(),
+        format!("app: PassAway desktop {} ({}/{})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+        format!("test mode: {}", state.test_mode),
+        format!("profiles: {} ({} with a vault)", profiles.len(), profiles.iter().filter(|p| p.has_vault).count()),
+        format!("active profile: {}", if active == LOCAL_PROFILE { "local" } else { "account" }),
+        format!(
+            "vault: {}",
+            if state.is_unlocked() {
+                "unlocked"
+            } else if state.profiles.vault_exists(&active) {
+                "locked"
+            } else {
+                "not created"
+            }
+        ),
+        format!("quick unlock: {}", quick_unlock_enabled(&state, &active)),
+        format!("auto-lock: {} s", state.auto_lock_seconds()),
+        format!(
+            "sync: {}",
+            match &config {
+                None => "not configured",
+                Some(c) if c.emulator_host.is_some() => "local emulator",
+                Some(_) => "Firebase",
+            }
+        ),
+        format!("last sync: {}", sync.last_success_at.map_or("never".to_string(), |t| format!("{} s ago", now - t))),
+        format!("sync error: {}", sync.last_error.as_deref().unwrap_or("none")),
+        format!("needs sign-in: {}", sync.needs_sign_in),
+        format!("unresolved conflicts: {}", sync.conflicts.len()),
+    ];
+    if let Ok(d) = peek_vault(&state, |v| v.diagnostics()) {
+        lines.push(format!(
+            "items: {} logins, {} notes, {} cards, {} passkeys, {} unreadable",
+            d.logins, d.notes, d.cards, d.passkeys, d.unreadable_items
+        ));
+        lines.push(format!(
+            "core {}: KDF {}, unlock methods {}, metadata authenticated: {}",
+            d.core_version,
+            d.kdf_profile,
+            d.unlock_methods.join(", "),
+            d.metadata_authenticated
+        ));
+    }
+    lines.join("\n")
 }
 
 #[tauri::command]

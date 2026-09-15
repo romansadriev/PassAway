@@ -107,17 +107,16 @@ fn prompt(label: &str) -> String {
     line.trim().to_string()
 }
 
-/// Hides input on a real terminal (via `rpassword`, which reads straight
-/// from the console device). Falls back to a plain visible stdin read when
-/// stdin isn't a TTY (piped input) — `rpassword` can't hide what isn't a
-/// terminal anyway, and this keeps scripting/automated testing possible.
+/// Hidden input from a real terminal only. Piped passwords are refused: a
+/// password in a pipe also sits in shell history, scripts, CI logs or an
+/// assistant's command transcript.
 fn prompt_password(label: &str) -> String {
     use std::io::IsTerminal;
-    if io::stdin().is_terminal() {
-        rpassword::prompt_password(label).expect("failed to read password")
-    } else {
-        prompt(label)
+    if !io::stdin().is_terminal() {
+        eprintln!("error: passwords can only be typed into an interactive terminal (piped input is refused)");
+        std::process::exit(1);
     }
+    rpassword::prompt_password(label).expect("failed to read password")
 }
 
 /// Unlocks a vault by master password, returning the derived `VaultKey`.
@@ -257,7 +256,36 @@ fn cmd_show(vault_dir: &Path, id_prefix: &str) -> Result<(), Box<dyn std::error:
 
     let sealed = find_by_prefix(&store, id_prefix)?;
     let record = vault::unseal_item(&vault_key, &sealed)?;
-    println!("{:#?}", record.item);
+    let field = |name: &str, value: &str| println!("{name:<16}{value}");
+    let optional = |value: &Option<String>| value.clone().unwrap_or_default();
+    match &record.item {
+        Some(VaultItem::Login { title, username, password, url, totp_secret, notes }) => {
+            field("Title:", title);
+            field("Username:", username);
+            field("Password:", password);
+            field("URL:", &optional(url));
+            field("2FA secret:", &optional(totp_secret));
+            field("Notes:", &optional(notes));
+        }
+        Some(VaultItem::Note { title, content }) => {
+            field("Title:", title);
+            field("Content:", content);
+        }
+        Some(VaultItem::Card { title, cardholder_name, number, expiry, cvv, notes }) => {
+            field("Title:", title);
+            field("Cardholder:", cardholder_name);
+            field("Number:", number);
+            field("Expiry:", expiry);
+            field("CVV:", cvv);
+            field("Notes:", &optional(notes));
+        }
+        Some(VaultItem::Passkey { rp_id, username, .. }) => {
+            field("Site:", rp_id);
+            field("Username:", &optional(username));
+            field("Private key:", "(never displayed)");
+        }
+        None => println!("(deleted)"),
+    }
     Ok(())
 }
 

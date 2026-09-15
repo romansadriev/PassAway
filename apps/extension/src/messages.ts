@@ -110,6 +110,7 @@ export type PopupRequest =
   | { type: "signOut" }
   | { type: "syncNow" }
   | { type: "setAutoLock"; minutes: number }
+  | { type: "diagnostics" }
   | { type: "passkeyRequestInfo"; requestId: string }
   | { type: "passkeyDecision"; requestId: string; decision: PasskeyDecision };
 

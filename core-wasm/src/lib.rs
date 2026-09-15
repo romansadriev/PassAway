@@ -167,6 +167,11 @@ impl WasmVault {
         to_json(&self.with(|v| v.list())?)
     }
 
+    /// Counts and settings for a bug report; no item contents.
+    pub fn diagnostics(&self) -> Result<String, JsError> {
+        to_json(&self.with(|v| v.diagnostics())?)
+    }
+
     pub fn get(&self, id: &str) -> Result<String, JsError> {
         to_json(&self.with(|v| v.get(id))?)
     }

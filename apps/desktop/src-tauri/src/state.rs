@@ -40,10 +40,13 @@ pub struct AppState {
     active_profile: Mutex<String>,
     last_activity: Mutex<Instant>,
     auto_lock_seconds: AtomicU64,
+    /// Throwaway data folder with debugging allowed (see `devguard`): quick
+    /// unlock is unavailable.
+    pub test_mode: bool,
 }
 
 impl AppState {
-    pub fn new(data_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf, test_mode: bool) -> Self {
         let profiles = Profiles::new(data_dir);
         let active = profiles.active();
         Self {
@@ -53,6 +56,7 @@ impl AppState {
             active_profile: Mutex::new(active),
             last_activity: Mutex::new(Instant::now()),
             auto_lock_seconds: AtomicU64::new(DEFAULT_AUTO_LOCK_SECONDS),
+            test_mode,
         }
     }
 

@@ -165,6 +165,9 @@ export const api = {
   signIn: (emulatorEmail: string | null) => invoke<ConnectResult>("sign_in", { emulatorEmail }),
   mergeLocalVault: (localPassword: string) => invoke<ImportSummary>("merge_local_vault", { localPassword }),
   signOut: (profileId: string, force: boolean) => invoke<void>("sign_out", { profileId, force }),
+
+  /** Versions, settings, counts and sync errors for a bug report; no item contents. */
+  diagnosticReport: () => invoke<string>("diagnostic_report"),
 };
 
 export function errorMessage(err: unknown): string {

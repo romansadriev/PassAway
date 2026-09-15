@@ -1,5 +1,7 @@
 package com.passaway.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -9,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -22,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.passaway.android.PassAwayApp
@@ -30,6 +34,7 @@ import com.passaway.android.vault.VaultRepository
 import com.passaway.android.vault.VaultStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 @Composable
 fun SettingsScreen(repo: VaultRepository, activity: FragmentActivity, status: VaultStatus, onClose: () -> Unit) {
@@ -38,7 +43,57 @@ fun SettingsScreen(repo: VaultRepository, activity: FragmentActivity, status: Va
         SecuritySection(repo, activity, status)
         SyncSection(repo, activity, status)
         DataSection(repo, activity)
+        DiagnosticsSection(repo, activity, status)
     }
+}
+
+@Composable
+private fun DiagnosticsSection(repo: VaultRepository, activity: FragmentActivity, status: VaultStatus) {
+    val action = rememberActionState()
+    var report by remember { mutableStateOf<String?>(null) }
+    Section("Diagnostics") {
+        Muted(
+            "Found a bug? Share this report instead of screenshots: versions, settings, item counts and sync errors — never your " +
+                "passwords, item names, usernames, URLs or notes. Nobody helping you ever needs your master password or recovery words.",
+        )
+        OutlinedButton(onClick = { action.run { report = diagnosticReport(repo, activity, status) } }, enabled = !action.busy, modifier = Modifier.fillMaxWidth()) {
+            Text("Show diagnostic report")
+        }
+        report?.let { text ->
+            SelectionContainer { Text(text, fontFamily = FontFamily.Monospace) }
+            TextButton(onClick = {
+                activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PassAway diagnostic report", text))
+            }) { Text("Copy report") }
+        }
+        ErrorText(action.error)
+    }
+}
+
+/** Plain-text bug report from non-secret fields only: no e-mail, no item contents. */
+private suspend fun diagnosticReport(repo: VaultRepository, activity: FragmentActivity, status: VaultStatus): String {
+    val appVersion = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName }.getOrNull() ?: "unknown"
+    val sync = status.sync
+    val lines = mutableListOf(
+        "PassAway diagnostic report (no passwords, item names, usernames, URLs or notes)",
+        "app: PassAway Android $appVersion (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})",
+        "vault: ${if (repo.isUnlocked()) "unlocked" else "locked"}",
+        "biometric unlock: ${status.deviceUnlockEnabled}",
+        "lock after leaving: ${PassAwayApp.backgroundLockSeconds(activity)} s",
+        "sync: ${if (!sync.configured) "not configured" else if (sync.emulator) "local emulator" else "Firebase"}, signed in: ${sync.signedIn}",
+        "last sync: ${sync.lastSuccessAt?.let { formatAgo(it) } ?: "never"}",
+        "sync error: ${sync.lastError ?: "none"}",
+        "needs sign-in: ${sync.needsSignIn}",
+        "unresolved conflicts: ${sync.conflicts}",
+    )
+    if (repo.isUnlocked()) {
+        val d = JSONObject(repo.diagnostics())
+        val methods = d.getJSONArray("unlock_methods").let { array -> (0 until array.length()).joinToString(", ") { array.getString(it) } }
+        lines += "items: ${d.getInt("logins")} logins, ${d.getInt("notes")} notes, ${d.getInt("cards")} cards, " +
+            "${d.getInt("passkeys")} passkeys, ${d.getInt("unreadable_items")} unreadable"
+        lines += "core ${d.getString("core_version")}: KDF ${d.getString("kdf_profile")}, unlock methods $methods, " +
+            "metadata authenticated: ${d.getBoolean("metadata_authenticated")}"
+    }
+    return lines.joinToString("\n")
 }
 
 @Composable

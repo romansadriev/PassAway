@@ -430,6 +430,42 @@ async function clearClipboardNow() {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostics
+
+/** Plain-text bug report from non-secret fields only: no e-mail, no item contents. */
+async function diagnosticReport(): Promise<string> {
+  const v = await restoreVault();
+  const sync = await syncState();
+  const chromeVersion = /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "unknown";
+  const lines = [
+    "PassAway diagnostic report (no passwords, item names, usernames, URLs or notes)",
+    `app: PassAway extension ${chrome.runtime.getManifest().version} (Chrome ${chromeVersion})`,
+    `vault: ${v ? "unlocked" : (await localGet<string>(LOCAL.meta)) ? "locked" : "not created"}`,
+    `auto-lock: ${(await localGet<number>(LOCAL.autoLock)) ?? DEFAULT_AUTO_LOCK_MINUTES} min`,
+    `sync: ${!sync.configured ? "not configured" : sync.emulator ? "local emulator" : "Firebase"}, signed in: ${sync.signedIn}`,
+    `last sync: ${sync.lastSuccessAt ? `${nowSeconds() - sync.lastSuccessAt} s ago` : "never"}`,
+    `sync error: ${sync.lastError ?? "none"}`,
+    `unresolved conflicts: ${sync.conflicts}`,
+  ];
+  if (v) {
+    const d = JSON.parse(v.diagnostics()) as {
+      core_version: string;
+      logins: number;
+      notes: number;
+      cards: number;
+      passkeys: number;
+      unreadable_items: number;
+      kdf_profile: string;
+      unlock_methods: string[];
+      metadata_authenticated: boolean;
+    };
+    lines.push(`items: ${d.logins} logins, ${d.notes} notes, ${d.cards} cards, ${d.passkeys} passkeys, ${d.unreadable_items} unreadable`);
+    lines.push(`core ${d.core_version}: KDF ${d.kdf_profile}, unlock methods ${d.unlock_methods.join(", ")}, metadata authenticated: ${d.metadata_authenticated}`);
+  }
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
 // Message handlers
 
 async function handlePopup(message: PopupRequest): Promise<unknown> {
@@ -507,6 +543,8 @@ async function handlePopup(message: PopupRequest): Promise<unknown> {
     case "setAutoLock":
       await chrome.storage.local.set({ [LOCAL.autoLock]: Math.max(1, Math.min(240, Math.round(message.minutes))) });
       return null;
+    case "diagnostics":
+      return diagnosticReport();
     case "generatePassword":
       return generatePassword(Math.max(8, Math.min(64, message.length)), true, true, true, message.symbols);
     case "copied":

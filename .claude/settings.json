@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard-secrets.mjs\""
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/AppData/Roaming/com.passaway.desktop/**)",
+      "Edit(~/AppData/Roaming/com.passaway.desktop/**)",
+      "Read(~/.passaway/**)",
+      "Edit(~/.passaway/**)",
+      "Read(**/keystore.properties)",
+      "Read(**/*.jks)"
+    ]
+  }
+}
