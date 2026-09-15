@@ -41,6 +41,8 @@ pub enum SyncError {
     Server { status: u16, message: String },
     #[error("unexpected server response: {0}")]
     Protocol(String),
+    #[error("the account's vault metadata failed authentication and was not applied")]
+    MetaAuthentication,
     #[error("the account already holds a different vault")]
     DifferentVault { remote_vault_id: String },
     #[error("sync kept conflicting with concurrent changes; try again")]

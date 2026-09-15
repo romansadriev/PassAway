@@ -234,9 +234,16 @@ impl WasmVault {
         to_json(&self.with(|v| v.import_encrypted(json, password))?)
     }
 
+    /// `user_verified`: the user re-entered the master password for this
+    /// request (sets the UV flag; required when the RP demands it).
     #[wasm_bindgen(js_name = passkeyRegister)]
-    pub fn passkey_register(&self, options_json: &str, origin: &str) -> Result<String, JsError> {
-        self.with(|v| v.passkey_register(options_json, origin, None))
+    pub fn passkey_register(&self, options_json: &str, origin: &str, user_verified: bool) -> Result<String, JsError> {
+        self.with(|v| v.passkey_register(options_json, origin, None, user_verified))
+    }
+
+    #[wasm_bindgen(js_name = verifyMasterPassword)]
+    pub fn verify_master_password(&self, password: &str) -> Result<(), JsError> {
+        self.with(|v| v.verify_master_password(password))
     }
 
     #[wasm_bindgen(js_name = passkeyCandidates)]
@@ -245,8 +252,8 @@ impl WasmVault {
     }
 
     #[wasm_bindgen(js_name = passkeyAssert)]
-    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str) -> Result<String, JsError> {
-        self.with(|v| v.passkey_assert(options_json, origin, item_id, None))
+    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str, user_verified: bool) -> Result<String, JsError> {
+        self.with(|v| v.passkey_assert(options_json, origin, item_id, None, user_verified))
     }
 
     /// Full sync. Resolves to `SyncOutcome` JSON; when `meta_changed` is set

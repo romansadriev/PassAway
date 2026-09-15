@@ -15,8 +15,8 @@ export function InitScreen({ title, onCreated }: { title: string; onCreated: (mn
       setError("Passwords do not match.");
       return;
     }
-    if ([...password].length < 8) {
-      setError("Master password must be at least 8 characters.");
+    if ([...password].length < 12) {
+      setError("Master password must be at least 12 characters.");
       return;
     }
     setBusy(true);
@@ -36,6 +36,7 @@ export function InitScreen({ title, onCreated }: { title: string; onCreated: (mn
         Choose a strong master password. It never leaves this device and is never sent anywhere — if you forget it, only
         your recovery kit (shown once, right after this) can get you back in.
       </p>
+      <p className="muted small">Use at least 12 characters, ideally four or more unrelated words. PassAway rejects passwords that are easy to guess.</p>
       <label>
         Master password
         <PasswordField value={password} onChange={setPassword} autoFocus />

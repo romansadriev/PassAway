@@ -129,7 +129,7 @@ function passwordInput(placeholder: string, autofocus = false) {
 
 function welcomeScreen(status: Status) {
   const errors = errorBox();
-  const password = passwordInput("Master password (8+ characters)", true);
+  const password = passwordInput("Master password (12+ characters)", true);
   const confirm = passwordInput("Confirm master password");
   const createButton = h("button", { type: "submit" }, "Create vault");
   const form = h(
@@ -139,6 +139,7 @@ function welcomeScreen(status: Status) {
         e.preventDefault();
         busy(createButton, errors, async () => {
           if (password.value !== confirm.value) throw new Error("Passwords do not match");
+          if ([...password.value].length < 12) throw new Error("Use at least 12 characters (four or more unrelated words work well)");
           const words = await send<string>({ type: "create", password: password.value });
           recoveryWordsScreen(words);
         });
@@ -574,15 +575,11 @@ async function passkeyScreen(requestId: string) {
   }
 
   const decide = async (decision: Parameters<typeof send>[0] & { type: "passkeyDecision" }) => {
-    try {
-      await send(decision);
-      window.close();
-    } catch (error) {
-      errors.show(error);
-    }
+    await send(decision);
+    window.close();
   };
-  const native = h("button", { type: "button", class: "secondary", onClick: () => decide({ type: "passkeyDecision", requestId, decision: { action: "native" } }) }, "Use another device or security key");
-  const cancel = h("button", { type: "button", class: "link", onClick: () => decide({ type: "passkeyDecision", requestId, decision: { action: "cancel" } }) }, "Cancel");
+  const native = h("button", { type: "button", class: "secondary", onClick: () => decide({ type: "passkeyDecision", requestId, decision: { action: "native" } }).catch((e) => errors.show(e)) }, "Use another device or security key");
+  const cancel = h("button", { type: "button", class: "link", onClick: () => decide({ type: "passkeyDecision", requestId, decision: { action: "cancel" } }).catch((e) => errors.show(e)) }, "Cancel");
   const siteLine = h("p", {}, info.kind === "create" ? "Create a passkey for " : "Sign in to ", h("span", { class: "site" }, info.rpId), ` (requested by ${info.origin})`);
 
   if (info.locked) {
@@ -598,21 +595,26 @@ async function passkeyScreen(requestId: string) {
     );
   }
 
+  // Sites that require user verification get it: the master password again.
+  const verification = info.requiresVerification ? passwordInput("Master password (required by this site)", true) : null;
+  const password = () => verification?.value || undefined;
+
   if (info.kind === "create") {
     const save = h("button", { type: "button" }, "Save passkey in PassAway");
-    save.addEventListener("click", () => busy(save, errors, () => decide({ type: "passkeyDecision", requestId, decision: { action: "create" } })));
-    return render(header("PassAway passkey"), siteLine, info.userName && h("p", { class: "muted" }, `Account: ${info.userName}`), save, native, cancel, errors.box);
+    save.addEventListener("click", () => busy(save, errors, () => decide({ type: "passkeyDecision", requestId, decision: { action: "create", password: password() } })));
+    return render(header("PassAway passkey"), siteLine, info.userName && h("p", { class: "muted" }, `Account: ${info.userName}`), verification, save, native, cancel, errors.box);
   }
 
   render(
     header("PassAway passkey"),
     siteLine,
+    verification,
     info.candidates.length === 0
       ? h("p", { class: "muted" }, "No PassAway passkey for this site.")
       : h(
           "div",
           { class: "list" },
-          ...info.candidates.map((c) => entry(c.username ?? "Passkey", info.rpId, () => decide({ type: "passkeyDecision", requestId, decision: { action: "use", itemId: c.id } }))),
+          ...info.candidates.map((c) => entry(c.username ?? "Passkey", info.rpId, () => decide({ type: "passkeyDecision", requestId, decision: { action: "use", itemId: c.id, password: password() } }).catch((e) => errors.show(e)))),
         ),
     native,
     cancel,

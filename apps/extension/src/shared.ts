@@ -38,8 +38,15 @@ export function normalizeConfig(json: string): FirebaseConfig {
     google_desktop_client_secret: text("google_desktop_client_secret", "googleDesktopClientSecret"),
     google_web_client_id: text("google_web_client_id", "googleWebClientId"),
   };
-  if (!/^[A-Za-z0-9-]+$/.test(config.project_id)) throw new Error("projectId is missing or invalid");
-  if (!config.api_key) throw new Error("apiKey is missing");
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(config.project_id)) throw new Error("projectId is missing or invalid");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(config.api_key)) throw new Error("apiKey is missing or invalid");
+  // The emulator switches sync to plain HTTP: it may only point at this computer.
+  if (config.emulator_host && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(config.emulator_host)) {
+    throw new Error("emulatorHost must be 127.0.0.1 or localhost");
+  }
+  for (const id of [config.google_web_client_id, config.google_desktop_client_id]) {
+    if (id && !/^[A-Za-z0-9._-]{1,256}$/.test(id)) throw new Error("OAuth client id is invalid");
+  }
   return config;
 }
 

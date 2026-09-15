@@ -22,7 +22,7 @@ const repo = path.resolve(import.meta.dirname, "..", "..", "..");
 const desktopExe = path.join(repo, "target", "release", "desktop.exe");
 const extensionDir = path.join(repo, "apps", "extension", "dist");
 const CDP_PORT = 9333;
-const MASTER = "cross client master password";
+const MASTER = "cross client jade ridge 3382";
 const EMAIL = `sync-${Date.now()}@example.com`;
 const EMULATOR_CONFIG = '{"project_id": "demo-passaway", "api_key": "emulator", "emulator_host": "127.0.0.1"}';
 

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, type AppStatus, errorMessage, type ImportSummary } from "../api";
 import { Modal, PasswordField } from "./Common";
 import { SyncPanel } from "./SyncPanel";
@@ -186,11 +185,6 @@ function DataSettings() {
     }
   }
 
-  async function pickFile(extensions: string[]): Promise<string | null> {
-    const picked = await open({ multiple: false, directory: false, filters: [{ name: "Export files", extensions }] });
-    return typeof picked === "string" ? picked : null;
-  }
-
   return (
     <div className="stack">
       <section>
@@ -204,9 +198,8 @@ function DataSettings() {
           disabled={busy}
           onClick={() =>
             run(async () => {
-              const path = await pickFile(["json", "csv", "xml"]);
-              if (!path) return;
-              const summary = await api.importFile(path);
+              const summary = await api.importFile();
+              if (!summary) return;
               setMessage(`${summaryText(summary)} Delete the export file now: it contains your passwords in plain text.`);
               setSkipped(summary.skipped);
             })
@@ -229,10 +222,7 @@ function DataSettings() {
             disabled={busy}
             onClick={() =>
               run(async () => {
-                const path = await save({ defaultPath: `passaway-backup-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: "PassAway backup", extensions: ["json"] }] });
-                if (!path) return;
-                await api.exportEncryptedFile(path);
-                setMessage("Encrypted backup saved.");
+                if (await api.exportEncryptedFile()) setMessage("Encrypted backup saved.");
               })
             }
           >
@@ -249,9 +239,9 @@ function DataSettings() {
               disabled={busy || !backupPassword}
               onClick={() =>
                 run(async () => {
-                  const path = await pickFile(["json"]);
-                  if (!path) return;
-                  setMessage(summaryText(await api.importEncryptedFile(path, backupPassword)));
+                  const summary = await api.importEncryptedFile(backupPassword);
+                  if (!summary) return;
+                  setMessage(summaryText(summary));
                   setBackupPassword("");
                 })
               }

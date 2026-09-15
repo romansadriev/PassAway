@@ -45,6 +45,13 @@ if (IS_TOP) {
     const { id, kind, optionsJson } = event.data as { id: string; kind: string; optionsJson: string };
     if ((kind !== "create" && kind !== "get") || typeof optionsJson !== "string") return;
     let result: WebAuthnResult;
+    // Only requests made during a real user gesture reach PassAway; a page
+    // can't pop approval windows on its own (read from the isolated world,
+    // so the page can't fake it).
+    if (!navigator.userActivation?.isActive) {
+      window.postMessage({ source: "passaway-content", id, result: { fallback: true } }, location.origin);
+      return;
+    }
     try {
       result = await ask<WebAuthnResult>({ type: "webauthn", kind, optionsJson });
     } catch {

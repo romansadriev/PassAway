@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use zeroize::Zeroize;
 
 use passaway_core::app::{AppError, Vault};
 use passaway_core::clock::now_unix;
@@ -167,15 +166,13 @@ pub fn run_sync(state: &AppState) -> Result<bool, String> {
     let snapshot = {
         let guard = state.session.lock().unwrap();
         match guard.as_ref() {
-            Some(s) if s.profile != LOCAL_PROFILE => Some((s.profile.clone(), *s.vault.vault_key().expose(), s.vault.meta().clone())),
+            Some(s) if s.profile != LOCAL_PROFILE => Some((s.profile.clone(), s.vault.vault_key().duplicate(), s.vault.meta().clone())),
             _ => None,
         }
     };
-    let Some((profile, mut key_bytes, meta_snapshot)) = snapshot else {
+    let Some((profile, vault_key, meta_snapshot)) = snapshot else {
         return Ok(false);
     };
-    let vault_key = VaultKey::new(key_bytes);
-    key_bytes.zeroize();
 
     state.sync.status.lock().unwrap().syncing = true;
     let result = sync_profile(state, &config, &profile, vault_key, meta_snapshot);

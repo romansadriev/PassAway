@@ -23,3 +23,5 @@ Cargo.lock.bak
 /apps/android/.idea
 /e2e/node_modules
 /e2e/artifacts
+/apps/android/keystore.properties
+*.jks

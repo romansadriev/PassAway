@@ -35,7 +35,12 @@ fun UnlockPanel(
 
     fun unlockWithBiometrics() = action.run {
         try {
-            repo.unlockWithDeviceKey(biometric.unlock(activity))
+            val deviceKey = biometric.unlock(activity)
+            try {
+                repo.unlockWithDeviceKey(deviceKey)
+            } finally {
+                deviceKey.fill(0)
+            }
             onUnlocked()
         } catch (e: BiometricInvalidatedException) {
             repo.disableDeviceUnlock()

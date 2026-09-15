@@ -166,9 +166,21 @@ pub fn create_credential(
     rp_id: &str,
     pub_key_cred_params_algs: &[i64],
     client_data_hash: &[u8; 32],
+    user_verified: bool,
 ) -> Result<NewCredential, PasskeyError> {
     validate_rp_id(origin, rp_id)?;
-    create_credential_unchecked(rp_id, pub_key_cred_params_algs, client_data_hash)
+    create_credential_unchecked(rp_id, pub_key_cred_params_algs, client_data_hash, user_verified)
+}
+
+/// Authenticator flags: presence is always tested (an explicit click/tap);
+/// UV is only claimed when the user re-verified for this request.
+fn flags(user_verified: bool) -> u8 {
+    let base = FLAG_USER_PRESENT | FLAG_BACKUP_ELIGIBLE | FLAG_BACKED_UP;
+    if user_verified {
+        base | FLAG_USER_VERIFIED
+    } else {
+        base
+    }
 }
 
 /// Registration for a caller whose right to `rp_id` was already verified by
@@ -178,6 +190,7 @@ pub(crate) fn create_credential_unchecked(
     rp_id: &str,
     pub_key_cred_params_algs: &[i64],
     client_data_hash: &[u8; 32],
+    user_verified: bool,
 ) -> Result<NewCredential, PasskeyError> {
     if !pub_key_cred_params_algs.is_empty() && !pub_key_cred_params_algs.contains(&COSE_ALG_ES256) {
         return Err(PasskeyError::UnsupportedAlgorithm);
@@ -192,10 +205,7 @@ pub(crate) fn create_credential_unchecked(
     let point = verifying_key.to_encoded_point(false);
     let cose_key = cose_ec2_key(point.x().expect("uncompressed point has x"), point.y().expect("uncompressed point has y"));
 
-    let mut authenticator_data = auth_data_prefix(
-        rp_id,
-        FLAG_USER_PRESENT | FLAG_USER_VERIFIED | FLAG_BACKUP_ELIGIBLE | FLAG_BACKED_UP | FLAG_ATTESTED_CREDENTIAL_DATA,
-    );
+    let mut authenticator_data = auth_data_prefix(rp_id, flags(user_verified) | FLAG_ATTESTED_CREDENTIAL_DATA);
     authenticator_data.extend_from_slice(&AAGUID);
     authenticator_data.extend_from_slice(&(credential_id.len() as u16).to_be_bytes());
     authenticator_data.extend_from_slice(&credential_id);
@@ -235,9 +245,10 @@ pub fn get_assertion(
     stored_rp_id: &str,
     private_key_pkcs8: &[u8],
     client_data_hash: &[u8; 32],
+    user_verified: bool,
 ) -> Result<Assertion, PasskeyError> {
     validate_rp_id(origin, rp_id)?;
-    get_assertion_unchecked(rp_id, stored_rp_id, private_key_pkcs8, client_data_hash)
+    get_assertion_unchecked(rp_id, stored_rp_id, private_key_pkcs8, client_data_hash, user_verified)
 }
 
 /// Assertion for an already-verified caller (see [`create_credential_unchecked`]).
@@ -246,13 +257,14 @@ pub(crate) fn get_assertion_unchecked(
     stored_rp_id: &str,
     private_key_pkcs8: &[u8],
     client_data_hash: &[u8; 32],
+    user_verified: bool,
 ) -> Result<Assertion, PasskeyError> {
     if !rp_id.eq_ignore_ascii_case(stored_rp_id) {
         return Err(PasskeyError::RpIdMismatch);
     }
     let signing_key = SigningKey::from_pkcs8_der(private_key_pkcs8).map_err(|_| PasskeyError::InvalidPrivateKey)?;
 
-    let authenticator_data = auth_data_prefix(rp_id, FLAG_USER_PRESENT | FLAG_USER_VERIFIED | FLAG_BACKUP_ELIGIBLE | FLAG_BACKED_UP);
+    let authenticator_data = auth_data_prefix(rp_id, flags(user_verified));
     let mut signed = authenticator_data.clone();
     signed.extend_from_slice(client_data_hash);
     let signature: Signature = signing_key.sign(&signed);
@@ -516,7 +528,7 @@ mod tests {
     #[test]
     fn registration_then_assertion_verifies_with_the_registered_public_key() {
         let client_data = client_data_json(Ceremony::Create, "Y2hhbGxlbmdl", "https://webauthn.io", false).unwrap();
-        let created = create_credential("https://webauthn.io", "webauthn.io", &[COSE_ALG_ES256, -257], &sha256(client_data.as_bytes())).unwrap();
+        let created = create_credential("https://webauthn.io", "webauthn.io", &[COSE_ALG_ES256, -257], &sha256(client_data.as_bytes()), true).unwrap();
 
         // authData layout: rpIdHash | flags | counter | aaguid | credIdLen | credId | COSE key
         assert_eq!(&created.authenticator_data[..32], &sha256(b"webauthn.io"));
@@ -526,7 +538,7 @@ mod tests {
 
         let get_client_data = client_data_json(Ceremony::Get, "YW5vdGhlcg", "https://webauthn.io", false).unwrap();
         let hash = sha256(get_client_data.as_bytes());
-        let assertion = get_assertion("https://webauthn.io", "webauthn.io", "webauthn.io", &created.private_key_pkcs8, &hash).unwrap();
+        let assertion = get_assertion("https://webauthn.io", "webauthn.io", "webauthn.io", &created.private_key_pkcs8, &hash, true).unwrap();
 
         let verifying_key = VerifyingKey::from_public_key_der(&created.public_key_spki).unwrap();
         let signature = Signature::from_der(&assertion.signature).unwrap();
@@ -538,14 +550,14 @@ mod tests {
 
     #[test]
     fn assertion_refuses_rp_id_different_from_stored_credential() {
-        let created = create_credential("https://bank.com", "bank.com", &[], &[0u8; 32]).unwrap();
+        let created = create_credential("https://bank.com", "bank.com", &[], &[0u8; 32], false).unwrap();
         // Even if evil.com passes validation for its own rp_id, it can't use bank.com's key.
         assert_eq!(
-            get_assertion("https://evil.com", "evil.com", "bank.com", &created.private_key_pkcs8, &[0u8; 32]).err(),
+            get_assertion("https://evil.com", "evil.com", "bank.com", &created.private_key_pkcs8, &[0u8; 32], true).err(),
             Some(PasskeyError::RpIdMismatch)
         );
         assert_eq!(
-            get_assertion("https://evil.com", "bank.com", "bank.com", &created.private_key_pkcs8, &[0u8; 32]).err(),
+            get_assertion("https://evil.com", "bank.com", "bank.com", &created.private_key_pkcs8, &[0u8; 32], true).err(),
             Some(PasskeyError::RpIdMismatch)
         );
     }
@@ -553,14 +565,14 @@ mod tests {
     #[test]
     fn rs256_only_relying_parties_are_refused() {
         assert_eq!(
-            create_credential("https://example.com", "example.com", &[-257], &[0u8; 32]).err(),
+            create_credential("https://example.com", "example.com", &[-257], &[0u8; 32], true).err(),
             Some(PasskeyError::UnsupportedAlgorithm)
         );
     }
 
     #[test]
     fn attestation_object_is_none_format_cbor() {
-        let created = create_credential("https://example.com", "example.com", &[], &[0u8; 32]).unwrap();
+        let created = create_credential("https://example.com", "example.com", &[], &[0u8; 32], true).unwrap();
         // {"fmt": "none", "attStmt": {}, "authData": h'…'}
         assert_eq!(created.attestation_object[0], 0xA3);
         assert_eq!(&created.attestation_object[1..5], b"\x63fmt");

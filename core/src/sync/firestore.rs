@@ -78,16 +78,46 @@ impl FirebaseConfig {
         }
     }
 
+    /// Rejects configurations that could send tokens somewhere unintended:
+    /// every value ends up in a URL, and `emulator_host` switches the client
+    /// to plain HTTP, so it may only point at this machine (or the Android
+    /// emulator's alias for it).
     pub fn validate(&self) -> Result<(), String> {
-        let id_ok = !self.project_id.is_empty() && self.project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !id_ok {
+        fn charset(value: &str, max: usize, extra: &[char]) -> bool {
+            !value.is_empty() && value.len() <= max && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+        }
+        if !charset(&self.project_id, 64, &['-']) {
             return Err("project_id is missing or invalid".into());
         }
-        if self.api_key.is_empty() {
-            return Err("api_key is missing".into());
+        if !charset(&self.api_key, 128, &['-', '_']) {
+            return Err("api_key is missing or invalid".into());
+        }
+        if let Some(host) = &self.emulator_host {
+            if !ALLOWED_EMULATOR_HOSTS.contains(&host.as_str()) {
+                return Err("emulator_host must be this computer (127.0.0.1 / localhost) or the Android emulator host (10.0.2.2)".into());
+            }
+        }
+        for (name, value) in [("google_desktop_client_id", &self.google_desktop_client_id), ("google_web_client_id", &self.google_web_client_id)] {
+            if value.as_deref().is_some_and(|v| !charset(v, 256, &['-', '_', '.'])) {
+                return Err(format!("{name} is invalid"));
+            }
+        }
+        if self.google_desktop_client_secret.as_deref().is_some_and(|v| !charset(v, 128, &['-', '_'])) {
+            return Err("google_desktop_client_secret is invalid".into());
         }
         Ok(())
     }
+}
+
+const ALLOWED_EMULATOR_HOSTS: [&str; 5] = ["127.0.0.1", "localhost", "::1", "[::1]", "10.0.2.2"];
+
+/// Firebase uids are opaque alphanumeric strings; anything else must never be
+/// spliced into a document path.
+pub fn validate_uid(uid: &str) -> Result<(), SyncError> {
+    if uid.is_empty() || uid.len() > 128 || !uid.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(SyncError::Protocol("invalid account id".into()));
+    }
+    Ok(())
 }
 
 pub struct FirestoreRemote<'a, T: HttpTransport> {
@@ -120,6 +150,8 @@ impl<'a, T: HttpTransport> FirestoreRemote<'a, T> {
     }
 
     async fn call(&self, method: &'static str, path_and_query: String, body: Option<Value>) -> Result<HttpResponse, SyncError> {
+        self.config.validate().map_err(SyncError::Protocol)?;
+        validate_uid(&self.uid)?;
         let request = HttpRequest {
             method,
             url: format!("{}/{}", self.config.firestore_base(), path_and_query),
@@ -342,6 +374,11 @@ pub fn encode_meta_fields(meta: &VaultMeta, revision: u64) -> Result<Value, Sync
         .vault_id
         .as_deref()
         .ok_or_else(|| SyncError::Protocol("vault meta has no vault_id".into()))?;
+    let meta_mac = meta
+        .meta_mac
+        .as_deref()
+        .and_then(|m| STANDARD.decode(m).ok())
+        .ok_or_else(|| SyncError::Protocol("vault meta is not authenticated".into()))?;
     let wrapped: Vec<Value> = meta
         .wrapped_keys
         .iter()
@@ -363,6 +400,7 @@ pub fn encode_meta_fields(meta: &VaultMeta, revision: u64) -> Result<Value, Sync
         "kdf_profile": string_value(profile),
         "kdf_salt": bytes_value(&meta.kdf_params.salt),
         "wrapped_keys": { "arrayValue": { "values": wrapped } },
+        "meta_mac": bytes_value(&meta_mac),
     }))
 }
 
@@ -401,6 +439,7 @@ pub fn decode_meta_document(doc: &Value) -> Result<RemoteMeta, SyncError> {
                 salt: read_bytes(fields, "kdf_salt")?,
             },
             wrapped_keys,
+            meta_mac: Some(STANDARD.encode(read_bytes(fields, "meta_mac")?)),
         },
         revision: revision.max(0) as u64,
         update_time: document_update_time(doc)?,
@@ -453,6 +492,8 @@ mod tests {
         let device = envelope::wrap_with_device_key(&DeviceKeyMaterial::new([2u8; 32]), &vault_key, DevicePlatform::Windows).unwrap();
         let mut meta = VaultMeta::new(KdfParams::generate(KdfProfile::Weak), vec![master, device]);
         meta.vault_id = Some("vault-123".into());
+        assert!(encode_meta_fields(&meta, 3).is_err(), "unauthenticated meta must not be uploaded");
+        meta.seal_mac(&vault_key);
 
         let fields = encode_meta_fields(&meta, 3).unwrap();
         assert!(!fields.to_string().contains("DeviceKeystore"));
@@ -463,6 +504,7 @@ mod tests {
         assert_eq!(decoded.meta.kdf_params.salt, meta.kdf_params.salt);
         assert_eq!(decoded.meta.wrapped_keys.len(), 1);
         assert_eq!(decoded.meta.wrapped_keys[0].method, WrapMethod::MasterPassword);
+        assert!(decoded.meta.verify_mac(&vault_key));
     }
 
     #[test]
@@ -479,5 +521,17 @@ mod tests {
         assert!(config.validate().is_ok());
         config.project_id = "bad/../id".into();
         assert!(config.validate().is_err());
+        config.project_id = "demo-passaway".into();
+        for evil in ["evil.com", "192.168.1.5", "127.0.0.1.evil.com", "0.0.0.0"] {
+            config.emulator_host = Some(evil.into());
+            assert!(config.validate().is_err(), "{evil}");
+        }
+        config.emulator_host = Some("10.0.2.2".into());
+        assert!(config.validate().is_ok());
+        config.api_key = "key&other=1".into();
+        assert!(config.validate().is_err());
+        assert!(validate_uid("abcDEF123").is_ok());
+        assert!(validate_uid("../../users/victim").is_err());
+        assert!(validate_uid("").is_err());
     }
 }

@@ -103,12 +103,12 @@ impl ItemStore for MemoryStore {
         Ok(true)
     }
 
-    fn mark_pushed(&self, id: Uuid, revision: u64, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError> {
-        self.update(id, |stored| {
-            stored.sync.synced_revision = revision;
+    fn mark_pushed(&self, pushed: &SealedItem, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError> {
+        self.update(pushed.id, |stored| {
+            stored.sync.synced_revision = pushed.revision;
             stored.sync.remote_update_time = Some(update_time.to_string());
             if stored.sync.local_seq == expected_local_seq {
-                stored.sealed.revision = revision;
+                stored.sealed = pushed.clone();
                 stored.sync.dirty = false;
             }
         });

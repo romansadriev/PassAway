@@ -20,6 +20,9 @@ impl UreqTransport {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            // Firebase endpoints never redirect; following one could hand the
+            // bearer token or refresh token to another host.
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .build();
         Self { agent: config.into() }

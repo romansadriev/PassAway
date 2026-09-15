@@ -99,7 +99,17 @@ function errorText(error: unknown): string {
 
 async function transport(method: string, url: string, requestJson: string): Promise<string> {
   const request = JSON.parse(requestJson) as { headers: Record<string, string>; body: string | null };
-  const response = await fetch(url, { method, headers: request.headers, body: request.body ?? undefined });
+  // Firebase never redirects; refusing redirects keeps bearer/refresh tokens
+  // from being forwarded anywhere else. No cookies, no caching of responses.
+  const response = await fetch(url, {
+    method,
+    headers: request.headers,
+    body: request.body ?? undefined,
+    redirect: "error",
+    credentials: "omit",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+  });
   return JSON.stringify({ status: response.status, body: await response.text() });
 }
 
@@ -310,6 +320,9 @@ async function handleWebAuthn(kind: "create" | "get", optionsJson: string, origi
     // let the browser's own implementation apply its checks and errors.
     return { fallback: true };
   }
+  // One approval window per site at a time: a page can't stack prompts.
+  if ([...pendingPasskeys.values()].some((p) => p.origin === origin)) return cancelled;
+
   if (kind === "get") {
     const v = await restoreVault();
     if (v) {
@@ -351,10 +364,12 @@ async function passkeyInfo(requestId: string): Promise<PasskeyRequestInfo> {
   if (!entry) throw new Error("This passkey request is no longer active.");
   const v = await restoreVault();
   let userName: string | null = null;
+  const options = JSON.parse(entry.optionsJson);
   if (entry.kind === "create") {
-    const options = JSON.parse(entry.optionsJson);
     userName = options.user?.name ?? options.user?.displayName ?? null;
   }
+  const requiresVerification =
+    (entry.kind === "create" ? options.authenticatorSelection?.userVerification : options.userVerification) === "required";
   const candidates = v && entry.kind === "get" ? (JSON.parse(v.passkeyCandidates(entry.optionsJson, entry.origin)) as { id: string; username: string | null }[]) : [];
   return {
     kind: entry.kind,
@@ -362,6 +377,7 @@ async function passkeyInfo(requestId: string): Promise<PasskeyRequestInfo> {
     rpId: entry.rpId,
     userName,
     locked: !v,
+    requiresVerification,
     candidates: candidates.map((c) => ({ id: c.id, username: c.username })),
   };
 }
@@ -372,9 +388,18 @@ async function passkeyDecision(requestId: string, decision: PasskeyDecision): Pr
   if (decision.action === "native") return entry.resolve({ fallback: true });
   if (decision.action === "cancel") return entry.resolve(cancelled);
   const v = await requireVault();
+  // User verification = re-entering the master password for this request.
+  // A wrong password throws here and the request stays pending.
+  let userVerified = false;
+  if (decision.password) {
+    v.verifyMasterPassword(decision.password);
+    userVerified = true;
+  }
   try {
     const responseJson =
-      decision.action === "create" ? v.passkeyRegister(entry.optionsJson, entry.origin) : v.passkeyAssert(entry.optionsJson, entry.origin, decision.itemId);
+      decision.action === "create"
+        ? v.passkeyRegister(entry.optionsJson, entry.origin, userVerified)
+        : v.passkeyAssert(entry.optionsJson, entry.origin, decision.itemId, userVerified);
     if (decision.action === "create") {
       await persist();
       scheduleSync();

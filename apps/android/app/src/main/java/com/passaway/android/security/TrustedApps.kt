@@ -46,8 +46,9 @@ object TrustedApps {
     fun signingCertFingerprints(context: Context, packageName: String): List<String> = runCatching {
         val info = context.packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         val signing = info.signingInfo ?: return emptyList()
-        val signatures = if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
-        signatures.map { fingerprint(sha256(it.toByteArray())) }
+        // The APK's *current* signers only: the rotation history also lists
+        // retired (possibly compromised) keys, which must not grant trust.
+        signing.apkContentsSigners.map { fingerprint(sha256(it.toByteArray())) }
     }.getOrDefault(emptyList())
 
     fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)

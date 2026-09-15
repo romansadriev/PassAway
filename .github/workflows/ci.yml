@@ -26,10 +26,11 @@ jobs:
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
-      - name: cargo audit
+      - name: cargo audit + cargo deny
         run: |
-          cargo install cargo-audit --locked
+          cargo install cargo-audit cargo-deny --locked
           cargo audit
+          cargo deny check
 
   wasm-extension:
     name: core-wasm (CSPRNG check) + extension build

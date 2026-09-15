@@ -22,7 +22,7 @@ use crate::sync::{self, MetaSyncOutcome, Remote, SyncError, SyncReport};
 use crate::totp::{TotpCode, TotpConfig};
 use crate::vault::{self, ItemStore, SealedItem, VaultItem, VaultMeta, VaultRecord};
 
-pub const MIN_MASTER_PASSWORD_CHARS: usize = 8;
+pub const MIN_MASTER_PASSWORD_CHARS: usize = 12;
 pub const EXPORT_FORMAT: &str = "passaway-encrypted-export";
 
 #[derive(Debug, thiserror::Error)]
@@ -49,11 +49,21 @@ pub enum AppError {
     Sync(#[from] SyncError),
 }
 
-fn validate_new_password(password: &str) -> Result<(), AppError> {
+/// The master password is the one secret an attacker with a copy of the
+/// encrypted vault (stolen laptop, compromised Google account) can attack
+/// offline; Argon2id only slows guessing down. Require real strength, not
+/// just length: at least 12 characters *and* a zxcvbn score of 3+ (resists
+/// ~10^8 guesses in its model, i.e. not a dictionary word + digits).
+pub fn validate_new_password(password: &str) -> Result<(), AppError> {
     if password.chars().count() < MIN_MASTER_PASSWORD_CHARS {
         return Err(AppError::Invalid(format!(
             "master password must be at least {MIN_MASTER_PASSWORD_CHARS} characters"
         )));
+    }
+    if zxcvbn::zxcvbn(password, &[]).score() < zxcvbn::Score::Three {
+        return Err(AppError::Invalid(
+            "master password is too easy to guess: use a longer passphrase, e.g. four or more unrelated words".into(),
+        ));
     }
     Ok(())
 }
@@ -149,13 +159,31 @@ impl<S: ItemStore> Vault<S> {
         let wrapped_master = envelope::wrap_with_master_key(&master_key, &vault_key)?;
         let (kit, recovery_material) = recovery::generate_recovery_kit();
         let wrapped_recovery = envelope::wrap_with_recovery_key(&recovery_material, &vault_key)?;
-        let meta = VaultMeta::new(kdf_params, vec![wrapped_master, wrapped_recovery]);
+        let mut meta = VaultMeta::new(kdf_params, vec![wrapped_master, wrapped_recovery]);
+        meta.seal_mac(&vault_key);
         Ok((Self { vault_key, meta, store }, kit.mnemonic))
     }
 
     pub fn unlock(meta: VaultMeta, password: &str, store: S) -> Result<Self, AppError> {
         let vault_key = unwrap_with_password(&meta, password)?;
+        // Metadata that came from sync always carries a MAC; if it doesn't
+        // verify, the wrappings were not written by a holder of this key.
+        if meta.meta_mac.is_some() && !meta.verify_mac(&vault_key) {
+            return Err(AppError::Invalid("vault metadata failed authentication".into()));
+        }
         Ok(Self { vault_key, meta, store })
+    }
+
+    /// Re-checks the master password of an unlocked vault (user verification
+    /// for sensitive actions such as signing with a passkey).
+    pub fn verify_master_password(&self, password: &str) -> Result<(), AppError> {
+        use subtle::ConstantTimeEq;
+        let candidate = unwrap_with_password(&self.meta, password)?;
+        if bool::from(candidate.expose().ct_eq(self.vault_key.expose())) {
+            Ok(())
+        } else {
+            Err(AppError::WrongPassword)
+        }
     }
 
     /// Unlock with a key recovered from a platform keystore (DPAPI, Android
@@ -180,10 +208,7 @@ impl<S: ItemStore> Vault<S> {
     }
 
     pub fn change_master_password(&mut self, current: &str, new_password: &str) -> Result<(), AppError> {
-        let check = unwrap_with_password(&self.meta, current)?;
-        if check.expose() != self.vault_key.expose() {
-            return Err(AppError::WrongPassword);
-        }
+        self.verify_master_password(current)?;
         validate_new_password(new_password)?;
         rewrap_master(&mut self.meta, &self.vault_key, new_password)?;
         sync::engine::mark_meta_dirty(&self.store)?;
@@ -355,11 +380,14 @@ impl<S: ItemStore> Vault<S> {
 
     /// Android: logins for a native app (`androidapp://package` URLs), plus
     /// web matches when the app hosts a WebView on a known domain.
-    pub fn match_android(&self, package_name: &str, web_domain: Option<&str>) -> Result<Vec<LoginMatch>, AppError> {
+    /// `cert_fingerprints`: SHA-256 fingerprints of the requesting app's
+    /// current signing certificates, as reported by the platform. Logins
+    /// saved with a pinned certificate only match an app signed with it.
+    pub fn match_android(&self, package_name: &str, web_domain: Option<&str>, cert_fingerprints: &[String]) -> Result<Vec<LoginMatch>, AppError> {
         let mut matches = Vec::new();
         for record in self.active_records()? {
             if let Some(VaultItem::Login { title, username, url: Some(url), .. }) = &record.item {
-                let app_match = autofill::match_android_package(url, package_name);
+                let app_match = autofill::match_android_package(url, package_name, cert_fingerprints);
                 let web_match = web_domain.and_then(|d| autofill::match_url(url, &format!("https://{d}/")));
                 if app_match || web_match.is_some() {
                     matches.push(LoginMatch {
@@ -389,16 +417,16 @@ impl<S: ItemStore> Vault<S> {
     /// is supplied by Android privileged callers (browsers); otherwise
     /// `clientDataJSON` is built here from `origin`. Returns
     /// `RegistrationResponseJSON`.
-    pub fn passkey_register(&self, options_json: &str, origin: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
-        self.passkey_register_as(options_json, &Caller::Web { origin }, client_data_hash)
+    pub fn passkey_register(&self, options_json: &str, origin: &str, client_data_hash: Option<[u8; 32]>, user_verified: bool) -> Result<String, AppError> {
+        self.passkey_register_as(options_json, &Caller::Web { origin }, client_data_hash, user_verified)
     }
 
     pub fn passkey_candidates(&self, options_json: &str, origin: &str) -> Result<Vec<PasskeyCandidate>, AppError> {
         self.passkey_candidates_as(options_json, &Caller::Web { origin })
     }
 
-    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
-        self.passkey_assert_as(options_json, &Caller::Web { origin }, item_id, client_data_hash)
+    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str, client_data_hash: Option<[u8; 32]>, user_verified: bool) -> Result<String, AppError> {
+        self.passkey_assert_as(options_json, &Caller::Web { origin }, item_id, client_data_hash, user_verified)
     }
 
     fn passkeys(&self) -> Result<Vec<(VaultRecord, String, Vec<u8>)>, AppError> {
@@ -415,9 +443,17 @@ impl<S: ItemStore> Vault<S> {
             .collect())
     }
 
-    pub fn passkey_register_as(&self, options_json: &str, caller: &Caller, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+    /// `user_verified`: the user re-proved who they are for this very request
+    /// (master password re-entry, biometric/device credential). Sets the UV
+    /// flag; a request demanding `userVerification: "required"` is refused
+    /// without it.
+    pub fn passkey_register_as(&self, options_json: &str, caller: &Caller, client_data_hash: Option<[u8; 32]>, user_verified: bool) -> Result<String, AppError> {
         let options: webauthn::CreationOptions = webauthn::parse(options_json)?;
         let rp_id = caller.resolve_rp_id(options.rp.id.as_deref())?;
+        let requirement = options.authenticator_selection.as_ref().and_then(|s| s.user_verification.as_deref());
+        if requirement == Some("required") && !user_verified {
+            return Err(AppError::Invalid("NotAllowedError: this site requires user verification".into()));
+        }
 
         let excluded: Vec<Vec<u8>> = options
             .exclude_credentials
@@ -434,7 +470,7 @@ impl<S: ItemStore> Vault<S> {
         };
         let hash = client_data_hash.unwrap_or_else(|| passkey::sha256(client_data_json.as_deref().unwrap_or("").as_bytes()));
         let algs: Vec<i64> = options.pub_key_cred_params.iter().map(|p| p.alg).collect();
-        let created = passkey::create_credential_unchecked(&rp_id, &algs, &hash)?;
+        let created = passkey::create_credential_unchecked(&rp_id, &algs, &hash, user_verified)?;
 
         let user_handle = webauthn::b64url_decode(&options.user.id)?;
         let username = Some(options.user.name.clone())
@@ -488,8 +524,11 @@ impl<S: ItemStore> Vault<S> {
 
     /// Signs the assertion with the chosen candidate. Returns
     /// `AuthenticationResponseJSON`.
-    pub fn passkey_assert_as(&self, options_json: &str, caller: &Caller, item_id: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+    pub fn passkey_assert_as(&self, options_json: &str, caller: &Caller, item_id: &str, client_data_hash: Option<[u8; 32]>, user_verified: bool) -> Result<String, AppError> {
         let options: webauthn::RequestOptions = webauthn::parse(options_json)?;
+        if options.user_verification.as_deref() == Some("required") && !user_verified {
+            return Err(AppError::Invalid("NotAllowedError: this site requires user verification".into()));
+        }
         let requested_rp = caller.resolve_rp_id(options.rp_id.as_deref())?;
         let candidates = self.passkey_candidates_as(options_json, caller)?;
         if !candidates.iter().any(|c| c.id == item_id) {
@@ -504,7 +543,7 @@ impl<S: ItemStore> Vault<S> {
             None => Some(passkey::client_data_json(Ceremony::Get, &options.challenge, &caller.client_data_origin(), false)?),
         };
         let hash = client_data_hash.unwrap_or_else(|| passkey::sha256(client_data_json.as_deref().unwrap_or("").as_bytes()));
-        let assertion = passkey::get_assertion_unchecked(&requested_rp, &rp_id, &private_key, &hash)?;
+        let assertion = passkey::get_assertion_unchecked(&requested_rp, &rp_id, &private_key, &hash, user_verified)?;
         Ok(webauthn::assertion_response(webauthn::AssertionParts {
             credential_id: &credential_id,
             client_data_json: client_data_json.as_deref(),
@@ -518,13 +557,14 @@ impl<S: ItemStore> Vault<S> {
     /// One full sync: vault meta first (so a password change elsewhere is
     /// adopted), then items.
     pub async fn sync<R: Remote>(&mut self, remote: &R) -> Result<SyncOutcome, AppError> {
+        let mac_before = self.meta.meta_mac.clone();
         let assigned_id = self.meta.ensure_vault_id();
-        let meta_outcome = sync::sync_meta(&self.store, &mut self.meta, remote).await?;
+        let meta_outcome = sync::sync_meta(&self.store, &mut self.meta, &self.vault_key, remote).await?;
         let report = sync::sync_items(&self.store, &self.vault_key, remote).await?;
         let adopted = matches!(meta_outcome, MetaSyncOutcome::Adopted | MetaSyncOutcome::ConflictRemoteKept);
         Ok(SyncOutcome {
             report,
-            meta_changed: assigned_id || adopted,
+            meta_changed: assigned_id || adopted || self.meta.meta_mac != mac_before,
             password_changed_elsewhere: adopted,
         })
     }
@@ -554,6 +594,7 @@ fn rewrap_master(meta: &mut VaultMeta, vault_key: &VaultKey, new_password: &str)
     let wrapped = envelope::wrap_with_master_key(&master_key, vault_key)?;
     meta.kdf_params = new_params;
     meta.upsert(wrapped);
+    meta.seal_mac(vault_key);
     Ok(())
 }
 
@@ -562,7 +603,7 @@ mod tests {
     use super::*;
     use crate::vault::MemoryStore;
 
-    const PASSWORD: &str = "correct horse battery";
+    const PASSWORD: &str = "quiet-meadow lantern 4817";
 
     fn new_vault() -> (Vault<MemoryStore>, String) {
         Vault::create(PASSWORD, KdfProfile::Weak, MemoryStore::new()).unwrap()
@@ -593,14 +634,23 @@ mod tests {
 
         assert!(matches!(Vault::recover(meta.clone(), "abandon abandon", "new password!", MemoryStore::new()), Err(AppError::InvalidRecoveryWords)));
         assert!(matches!(Vault::recover(meta.clone(), &words, "short", MemoryStore::new()), Err(AppError::Invalid(_))));
-        let mut recovered = Vault::recover(meta, &words, "brand new password", store).unwrap();
+        assert!(matches!(Vault::recover(meta.clone(), &words, "password1234", MemoryStore::new()), Err(AppError::Invalid(_))), "long but guessable");
+        let mut recovered = Vault::recover(meta, &words, "brand-new orbit lantern 5521", store).unwrap();
         assert!(matches!(recovered.get(&id).unwrap(), ItemDetail::Login { .. }));
         assert_eq!(recovered.store().get_setting("sync.meta.dirty").unwrap().as_deref(), Some("1"));
         assert!(Vault::unlock(recovered.meta().clone(), PASSWORD, MemoryStore::new()).is_err());
 
-        assert!(matches!(recovered.change_master_password("nope nope", "another password"), Err(AppError::WrongPassword)));
-        recovered.change_master_password("brand new password", "another password").unwrap();
-        assert!(Vault::unlock(recovered.meta().clone(), "another password", MemoryStore::new()).is_ok());
+        assert!(matches!(recovered.change_master_password("nope nope", "another cobalt harbor 9087"), Err(AppError::WrongPassword)));
+        recovered.change_master_password("brand-new orbit lantern 5521", "another cobalt harbor 9087").unwrap();
+        assert!(Vault::unlock(recovered.meta().clone(), "another cobalt harbor 9087", MemoryStore::new()).is_ok());
+        assert!(recovered.verify_master_password("another cobalt harbor 9087").is_ok());
+        assert!(matches!(recovered.verify_master_password("nope nope nope"), Err(AppError::WrongPassword)));
+
+        // Tampered synced metadata is refused at unlock.
+        let mut tampered = recovered.meta().clone();
+        tampered.kdf_params.salt[0] ^= 1;
+        tampered.seal_mac(&VaultKey::new([1u8; 32]));
+        assert!(Vault::unlock(tampered, "another cobalt harbor 9087", MemoryStore::new()).is_err());
     }
 
     #[test]
@@ -637,7 +687,7 @@ mod tests {
         let export = vault.export_encrypted().unwrap();
         assert!(!export.contains("site.example"), "export must not contain plaintext");
 
-        let (other, _) = Vault::create("another password", KdfProfile::Weak, MemoryStore::new()).unwrap();
+        let (other, _) = Vault::create("another cobalt harbor 9087", KdfProfile::Weak, MemoryStore::new()).unwrap();
         assert!(matches!(other.import_encrypted(&export, "wrong"), Err(AppError::WrongPassword)));
         assert_eq!(other.import_encrypted(&export, PASSWORD).unwrap().imported, 1);
         assert_eq!(other.list().unwrap()[0].title, "Site");
@@ -652,16 +702,16 @@ mod tests {
             "excludeCredentials":[],"authenticatorSelection":{"residentKey":"required"},"attestation":"none"}"#;
 
         // A phishing origin cannot register for webauthn.io.
-        assert!(matches!(vault.passkey_register(create, "https://webauthn.io.evil.com", None), Err(AppError::Passkey(_))));
+        assert!(matches!(vault.passkey_register(create, "https://webauthn.io.evil.com", None, true), Err(AppError::Passkey(_))));
 
-        let response: serde_json::Value = serde_json::from_str(&vault.passkey_register(create, "https://webauthn.io", None).unwrap()).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&vault.passkey_register(create, "https://webauthn.io", None, true).unwrap()).unwrap();
         let credential_id = response["id"].as_str().unwrap().to_string();
         let client_data = webauthn::b64url_decode(response["response"]["clientDataJSON"].as_str().unwrap()).unwrap();
         assert!(String::from_utf8(client_data).unwrap().contains("\"origin\":\"https://webauthn.io\""));
 
         // Re-registering an excluded credential fails.
         let exclude = create.replace("\"excludeCredentials\":[]", &format!("\"excludeCredentials\":[{{\"type\":\"public-key\",\"id\":\"{credential_id}\"}}]"));
-        assert!(matches!(vault.passkey_register(&exclude, "https://webauthn.io", None), Err(AppError::Invalid(_))));
+        assert!(matches!(vault.passkey_register(&exclude, "https://webauthn.io", None, true), Err(AppError::Invalid(_))));
 
         let get = format!(r#"{{"challenge":"Z2V0LTE","rpId":"webauthn.io","allowCredentials":[{{"type":"public-key","id":"{credential_id}"}}]}}"#);
         let candidates = vault.passkey_candidates(&get, "https://webauthn.io").unwrap();
@@ -670,12 +720,20 @@ mod tests {
 
         // Origin mismatch: no candidates leak, no assertion is produced.
         assert!(vault.passkey_candidates(&get, "https://evil.com").is_err());
-        assert!(vault.passkey_assert(&get, "https://evil.com", &candidates[0].id, None).is_err());
+        assert!(vault.passkey_assert(&get, "https://evil.com", &candidates[0].id, None, true).is_err());
         let evil_rp = get.replace("\"rpId\":\"webauthn.io\"", "\"rpId\":\"evil.com\"");
-        assert!(vault.passkey_assert(&evil_rp, "https://evil.com", &candidates[0].id, None).is_err());
+        assert!(vault.passkey_assert(&evil_rp, "https://evil.com", &candidates[0].id, None, true).is_err());
 
         let assertion: serde_json::Value =
-            serde_json::from_str(&vault.passkey_assert(&get, "https://webauthn.io", &candidates[0].id, None).unwrap()).unwrap();
+            serde_json::from_str(&vault.passkey_assert(&get, "https://webauthn.io", &candidates[0].id, None, true).unwrap()).unwrap();
+        let flags = webauthn::b64url_decode(assertion["response"]["authenticatorData"].as_str().unwrap()).unwrap()[32];
+        assert_eq!(flags & 0x04, 0x04, "UV set after verification");
+        let unverified: serde_json::Value =
+            serde_json::from_str(&vault.passkey_assert(&get, "https://webauthn.io", &candidates[0].id, None, false).unwrap()).unwrap();
+        let flags = webauthn::b64url_decode(unverified["response"]["authenticatorData"].as_str().unwrap()).unwrap()[32];
+        assert_eq!(flags & 0x04, 0, "UV never claimed without verification");
+        let required = get.replace("\"challenge\"", "\"userVerification\":\"required\",\"challenge\"");
+        assert!(vault.passkey_assert(&required, "https://webauthn.io", &candidates[0].id, None, false).is_err());
         assert_eq!(assertion["id"], credential_id.as_str());
         assert_eq!(webauthn::b64url_decode(assertion["response"]["userHandle"].as_str().unwrap()).unwrap(), b"user-1");
 
@@ -706,11 +764,11 @@ mod tests {
         let impostor = Caller::AndroidApp { package: "com.evil.app", cert_sha256: &cert, asset_links_json: &links };
         let create = r#"{"rp":{"id":"bank.com"},"user":{"id":"dQ","name":"roman"},"challenge":"Yw","pubKeyCredParams":[{"type":"public-key","alg":-7}]}"#;
 
-        assert!(vault.passkey_register_as(create, &impostor, None).is_err());
+        assert!(vault.passkey_register_as(create, &impostor, None, true).is_err());
         let no_rp = r#"{"rp":{},"user":{"id":"dQ","name":"roman"},"challenge":"Yw"}"#;
-        assert!(vault.passkey_register_as(no_rp, &app, None).is_err());
+        assert!(vault.passkey_register_as(no_rp, &app, None, true).is_err());
 
-        let response: serde_json::Value = serde_json::from_str(&vault.passkey_register_as(create, &app, None).unwrap()).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&vault.passkey_register_as(create, &app, None, true).unwrap()).unwrap();
         let cdj = String::from_utf8(webauthn::b64url_decode(response["response"]["clientDataJSON"].as_str().unwrap()).unwrap()).unwrap();
         assert!(cdj.contains("android:apk-key-hash:"), "{cdj}");
 
@@ -721,15 +779,15 @@ mod tests {
         // The browser path for the real site sees the same passkey…
         assert_eq!(vault.passkey_candidates(get, "https://bank.com").unwrap().len(), 1);
         // …and a browser-supplied client data hash is used as-is.
-        assert!(vault.passkey_assert_as(get, &app, &candidates[0].id, Some([7u8; 32])).is_ok());
-        assert!(vault.passkey_assert_as(get, &impostor, &candidates[0].id, None).is_err());
+        assert!(vault.passkey_assert_as(get, &app, &candidates[0].id, Some([7u8; 32]), true).is_ok());
+        assert!(vault.passkey_assert_as(get, &impostor, &candidates[0].id, None, true).is_err());
     }
 
     #[test]
     fn copy_items_into_another_vault() {
         let (local, _) = new_vault();
         local.add(login("A", "https://a.example")).unwrap();
-        let (account, _) = Vault::create("account password", KdfProfile::Weak, MemoryStore::new()).unwrap();
+        let (account, _) = Vault::create("account violet summit 3310", KdfProfile::Weak, MemoryStore::new()).unwrap();
         assert_eq!(local.copy_items_into(&account).unwrap().imported, 1);
         assert_eq!(local.copy_items_into(&account).unwrap().duplicates, 1);
     }

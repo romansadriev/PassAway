@@ -1,6 +1,7 @@
 [package]
 name = "desktop"
 version = "0.1.0"
+publish = false
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -24,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 passaway-core = { version = "0.1.0", path = "../../../core" }
 tauri-plugin-global-shortcut = "2.3.2"
-windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_StationsAndDesktops"] }
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
 tauri-plugin-notification = "2.4.0"
 pollster = "1.0.1"

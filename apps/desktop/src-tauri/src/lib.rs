@@ -6,6 +6,7 @@ mod oauth;
 mod profiles;
 mod state;
 mod sync_service;
+mod workstation;
 
 use std::time::Duration;
 
@@ -28,6 +29,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        // Only the bundled UI may ever load inside the window; links go to
+        // the system browser via the opener plugin instead.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
+                .on_navigation(|_webview, url| {
+                    url.host_str() == Some("tauri.localhost") || url.scheme() == "tauri" || (cfg!(dev) && url.host_str() == Some("localhost"))
+                })
+                .build(),
+        )
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app_handle, _shortcut, event| {
@@ -61,11 +71,17 @@ pub fn run() {
                 eprintln!("failed to register auto-type hotkey (Ctrl+Alt+\\): {e}");
             }
 
-            // Auto-lock watchdog.
+            // Auto-lock watchdog: after inactivity, and immediately when the
+            // Windows session is locked (ТЗ.md section A).
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(BACKGROUND_TICK);
-                if handle.state::<AppState>().lock_if_idle() {
+                let state = handle.state::<AppState>();
+                let session_locked = state.is_unlocked() && workstation::is_locked();
+                if session_locked {
+                    state.lock();
+                }
+                if session_locked || state.lock_if_idle() {
                     let _ = handle.emit("vault-locked", ());
                 }
             });

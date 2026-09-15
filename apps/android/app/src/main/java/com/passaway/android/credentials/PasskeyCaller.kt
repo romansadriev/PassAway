@@ -21,8 +21,8 @@ sealed interface PasskeyCaller {
         fun resolve(context: Context, info: CallingAppInfo): PasskeyCaller {
             val origin = runCatching { info.getOrigin(TrustedApps.privilegedBrowsersJson(context)) }.getOrNull()
             if (!origin.isNullOrBlank()) return Web(origin.trimEnd('/'))
-            val signing = info.signingInfo
-            val signature = if (signing.hasMultipleSigners()) signing.apkContentsSigners.first() else signing.signingCertificateHistory.first()
+            // Current signer of the calling APK (never a retired key from the rotation history).
+            val signature = info.signingInfo.apkContentsSigners.first()
             return App(info.packageName, TrustedApps.sha256(signature.toByteArray()))
         }
     }
@@ -33,12 +33,12 @@ fun VaultRepository.passkeyCandidates(caller: PasskeyCaller, requestJson: String
     is PasskeyCaller.App -> passkeyCandidatesApp(requestJson, caller.packageName, caller.certSha256)
 }
 
-fun VaultRepository.passkeyRegister(caller: PasskeyCaller, requestJson: String, clientDataHash: ByteArray?): String = when (caller) {
-    is PasskeyCaller.Web -> passkeyRegisterWeb(requestJson, caller.origin, clientDataHash)
-    is PasskeyCaller.App -> passkeyRegisterApp(requestJson, caller.packageName, caller.certSha256, clientDataHash)
+fun VaultRepository.passkeyRegister(caller: PasskeyCaller, requestJson: String, clientDataHash: ByteArray?, userVerified: Boolean): String = when (caller) {
+    is PasskeyCaller.Web -> passkeyRegisterWeb(requestJson, caller.origin, clientDataHash, userVerified)
+    is PasskeyCaller.App -> passkeyRegisterApp(requestJson, caller.packageName, caller.certSha256, clientDataHash, userVerified)
 }
 
-fun VaultRepository.passkeyAssert(caller: PasskeyCaller, requestJson: String, itemId: String, clientDataHash: ByteArray?): String = when (caller) {
-    is PasskeyCaller.Web -> passkeyAssertWeb(requestJson, caller.origin, itemId, clientDataHash)
-    is PasskeyCaller.App -> passkeyAssertApp(requestJson, caller.packageName, caller.certSha256, itemId, clientDataHash)
+fun VaultRepository.passkeyAssert(caller: PasskeyCaller, requestJson: String, itemId: String, clientDataHash: ByteArray?, userVerified: Boolean): String = when (caller) {
+    is PasskeyCaller.Web -> passkeyAssertWeb(requestJson, caller.origin, itemId, clientDataHash, userVerified)
+    is PasskeyCaller.App -> passkeyAssertApp(requestJson, caller.packageName, caller.certSha256, itemId, clientDataHash, userVerified)
 }

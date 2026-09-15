@@ -16,8 +16,8 @@ export function RecoverScreen({ onRecovered, onCancel }: { onRecovered: () => vo
       setError("Passwords do not match.");
       return;
     }
-    if ([...password].length < 8) {
-      setError("Master password must be at least 8 characters.");
+    if ([...password].length < 12) {
+      setError("Master password must be at least 12 characters.");
       return;
     }
     setBusy(true);

@@ -141,7 +141,7 @@ export function ItemDetailView({
           )}
           {armed && (
             <p className="muted small">
-              Armed. Switch to the target window, click into the username field, then press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>\</kbd>.
+              Armed for one use within 2 minutes. Switch to the target window, click into the username field, then press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>\</kbd>.
             </p>
           )}
           <Actions>

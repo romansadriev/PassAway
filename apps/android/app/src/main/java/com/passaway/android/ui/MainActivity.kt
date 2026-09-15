@@ -90,7 +90,8 @@ private fun WelcomeScreen(repo: VaultRepository, activity: FragmentActivity, sta
             }
         }
         Section("Or create a new vault") {
-            PasswordField(password, { password = it }, "Master password (8+ characters)")
+            PasswordField(password, { password = it }, "Master password (12+ characters)")
+            Muted("Four or more unrelated words work well. Easy-to-guess passwords are rejected.")
             PasswordField(confirm, { confirm = it }, "Confirm master password")
             Button(
                 onClick = {

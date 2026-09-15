@@ -21,8 +21,14 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Only Google sign-in with a verified address is accepted, even if other
+    // Firebase Auth providers (anonymous, e-mail link, …) get enabled on the
+    // project by mistake later.
     function isOwner(uid) {
-      return request.auth != null && request.auth.uid == uid;
+      return request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true;
     }
 
     function hasExactly(data, fields) {
@@ -40,7 +46,9 @@ service cloud.firestore {
     }
 
     function validMeta(data) {
-      return hasExactly(data, ['vault_id', 'revision', 'kdf_profile', 'kdf_salt', 'wrapped_keys'])
+      return hasExactly(data, ['vault_id', 'revision', 'kdf_profile', 'kdf_salt', 'wrapped_keys', 'meta_mac'])
+        // HMAC-SHA256 under the vault key; clients verify it before adopting.
+        && data.meta_mac is bytes && data.meta_mac.size() == 32
         && data.vault_id is string && data.vault_id.size() >= 1 && data.vault_id.size() <= 64
         && data.revision is int && data.revision >= 1
         && data.kdf_profile in ['Standard', 'Weak']

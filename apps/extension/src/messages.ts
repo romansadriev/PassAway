@@ -73,10 +73,16 @@ export interface PasskeyRequestInfo {
   rpId: string;
   userName: string | null;
   locked: boolean;
+  /** The site demands user verification: the master password must be re-entered. */
+  requiresVerification: boolean;
   candidates: { id: string; username: string | null }[];
 }
 
-export type PasskeyDecision = { action: "create" } | { action: "use"; itemId: string } | { action: "native" } | { action: "cancel" };
+export type PasskeyDecision =
+  | { action: "create"; password?: string }
+  | { action: "use"; itemId: string; password?: string }
+  | { action: "native" }
+  | { action: "cancel" };
 
 export type PopupRequest =
   | { type: "status" }

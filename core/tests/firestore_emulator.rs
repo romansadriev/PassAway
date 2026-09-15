@@ -72,7 +72,7 @@ fn two_devices_sync_through_the_emulator() {
     let remote = FirestoreRemote::new(&transport, &cfg, &alice.uid, &alice.id_token);
 
     // Device A (desktop-like, SQLite) creates the vault and pushes it.
-    let (mut a, _words) = Vault::create("emulator password", KdfProfile::Weak, LocalStore::open_in_memory().unwrap()).unwrap();
+    let (mut a, _words) = Vault::create("emulator quartz field 6620", KdfProfile::Weak, LocalStore::open_in_memory().unwrap()).unwrap();
     let id = a.add(login("Bank", "v1")).unwrap();
     let first = block_on(a.sync(&remote)).unwrap();
     assert_eq!(first.report.pushed, 1);
@@ -80,8 +80,8 @@ fn two_devices_sync_through_the_emulator() {
 
     // Device B (extension-like, in-memory) joins with the master password.
     let remote_meta = block_on(remote.get_meta()).unwrap().expect("meta uploaded");
-    assert!(Vault::unlock(remote_meta.meta.clone(), "wrong password", MemoryStore::new()).is_err());
-    let mut b = Vault::unlock(remote_meta.meta.clone(), "emulator password", MemoryStore::new()).unwrap();
+    assert!(Vault::unlock(remote_meta.meta.clone(), "wrong password guess 1", MemoryStore::new()).is_err());
+    let mut b = Vault::unlock(remote_meta.meta.clone(), "emulator quartz field 6620", MemoryStore::new()).unwrap();
     engine::record_adopted_meta(b.store(), &remote_meta).unwrap();
     assert_eq!(block_on(b.sync(&remote)).unwrap().report.pulled, 1);
     assert_eq!(contents(&b), vec!["Bank=v1"]);
@@ -104,11 +104,11 @@ fn two_devices_sync_through_the_emulator() {
     assert_eq!(contents(&a), vec!["Bank=from-a"]);
 
     // A master-password change on A is adopted by B on its next sync.
-    a.change_master_password("emulator password", "changed password").unwrap();
+    a.change_master_password("emulator quartz field 6620", "changed amber delta 1184").unwrap();
     block_on(a.sync(&remote)).unwrap();
     let adopted = block_on(b.sync(&remote)).unwrap();
     assert!(adopted.password_changed_elsewhere);
-    assert!(Vault::unlock(b.meta().clone(), "changed password", MemoryStore::new()).is_ok());
+    assert!(Vault::unlock(b.meta().clone(), "changed amber delta 1184", MemoryStore::new()).is_ok());
 
     // Token refresh keeps the same identity.
     let refreshed = block_on(auth::refresh_session(&transport, &cfg, &alice, passaway_core::clock::now_unix())).unwrap();
@@ -126,7 +126,7 @@ fn security_rules_isolate_accounts_and_vaults() {
     let bob = sign_in(&transport, "bob");
 
     let alice_remote = FirestoreRemote::new(&transport, &cfg, &alice.uid, &alice.id_token);
-    let (mut alice_vault, _) = Vault::create("alice password", KdfProfile::Weak, MemoryStore::new()).unwrap();
+    let (mut alice_vault, _) = Vault::create("alice juniper coast 5157", KdfProfile::Weak, MemoryStore::new()).unwrap();
     alice_vault.add(login("Alice secret", "a")).unwrap();
     block_on(alice_vault.sync(&alice_remote)).unwrap();
 
@@ -134,7 +134,7 @@ fn security_rules_isolate_accounts_and_vaults() {
     let bob_on_alice = FirestoreRemote::new(&transport, &cfg, &alice.uid, &bob.id_token);
     assert!(matches!(block_on(bob_on_alice.list_items()), Err(SyncError::Server { status: 403, .. })));
     assert!(matches!(block_on(bob_on_alice.get_meta()), Err(SyncError::Server { status: 403, .. })));
-    let (mut intruder, _) = Vault::create("bob password", KdfProfile::Weak, MemoryStore::new()).unwrap();
+    let (mut intruder, _) = Vault::create("bob saffron valley 2046", KdfProfile::Weak, MemoryStore::new()).unwrap();
     intruder.add(login("planted", "x")).unwrap();
     assert!(block_on(intruder.sync(&bob_on_alice)).is_err());
 
@@ -143,7 +143,7 @@ fn security_rules_isolate_accounts_and_vaults() {
     assert!(block_on(anonymous.list_items()).is_err());
 
     // A different vault can't be pushed into an account that already has one.
-    let (mut other_vault, _) = Vault::create("second vault", KdfProfile::Weak, MemoryStore::new()).unwrap();
+    let (mut other_vault, _) = Vault::create("second walnut ridge 7392", KdfProfile::Weak, MemoryStore::new()).unwrap();
     let err = block_on(other_vault.sync(&alice_remote)).unwrap_err();
     assert!(err.to_string().contains("different vault"), "{err}");
 

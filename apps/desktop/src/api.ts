@@ -151,9 +151,10 @@ export const api = {
 
   setAutotypeSelection: (id: string) => invoke<void>("set_autotype_selection", { id }),
 
-  importFile: (path: string) => invoke<ImportSummary>("import_file", { path }),
-  importEncryptedFile: (path: string, password: string) => invoke<ImportSummary>("import_encrypted_file", { path, password }),
-  exportEncryptedFile: (path: string) => invoke<void>("export_encrypted_file", { path }),
+  // File dialogs run in the Rust backend; the UI never handles file paths.
+  importFile: () => invoke<ImportSummary | null>("import_file"),
+  importEncryptedFile: (password: string) => invoke<ImportSummary | null>("import_encrypted_file", { password }),
+  exportEncryptedFile: () => invoke<boolean>("export_encrypted_file"),
 
   getSyncConfig: () => invoke<FirebaseConfig | null>("get_sync_config"),
   setSyncConfig: (configJson: string) => invoke<FirebaseConfig>("set_sync_config", { configJson }),

@@ -46,6 +46,13 @@ secret_key_type!(
 );
 
 impl VaultKey {
+    /// A second owned copy, for code that must use the key outside the
+    /// session lock (background sync). The temporary passed to `new` is
+    /// zeroized there; both copies zeroize on drop.
+    pub fn duplicate(&self) -> Self {
+        Self::new(*self.expose())
+    }
+
     /// Generates a fresh random `VaultKey` for a brand-new vault, from the
     /// OS CSPRNG.
     pub fn generate() -> Self {

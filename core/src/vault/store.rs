@@ -50,7 +50,7 @@ pub trait ItemStore {
     fn apply_remote(&self, item: &SealedItem, update_time: &str, expected_local_seq: Option<u64>) -> Result<bool, StoreError>;
     /// Records a successful push. If the item changed locally since the push
     /// was prepared (`local_seq` moved on), it stays dirty.
-    fn mark_pushed(&self, id: Uuid, revision: u64, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError>;
+    fn mark_pushed(&self, pushed: &SealedItem, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError>;
     fn set_remote_update_time(&self, id: Uuid, update_time: &str) -> Result<(), StoreError>;
     /// Forget the server state: the item will be pushed as a new document.
     fn reset_sync_state(&self, id: Uuid) -> Result<(), StoreError>;
@@ -211,15 +211,30 @@ impl ItemStore for LocalStore {
         Ok(changed == 1)
     }
 
-    fn mark_pushed(&self, id: Uuid, revision: u64, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError> {
+    fn mark_pushed(&self, pushed: &SealedItem, update_time: &str, expected_local_seq: u64) -> Result<(), StoreError> {
+        // SET expressions all see the pre-update row, so `local_seq` below is
+        // the value the push was prepared from.
         self.conn.execute(
             "UPDATE items SET
                 synced_revision = ?2,
                 remote_update_time = ?3,
                 revision = CASE WHEN local_seq = ?4 THEN ?2 ELSE revision END,
+                deleted = CASE WHEN local_seq = ?4 THEN ?5 ELSE deleted END,
+                updated_at = CASE WHEN local_seq = ?4 THEN ?6 ELSE updated_at END,
+                nonce = CASE WHEN local_seq = ?4 THEN ?7 ELSE nonce END,
+                ciphertext = CASE WHEN local_seq = ?4 THEN ?8 ELSE ciphertext END,
                 dirty = CASE WHEN local_seq = ?4 THEN 0 ELSE 1 END
              WHERE id = ?1",
-            params![id.to_string(), revision as i64, update_time, expected_local_seq as i64],
+            params![
+                pushed.id.to_string(),
+                pushed.revision as i64,
+                update_time,
+                expected_local_seq as i64,
+                pushed.deleted,
+                pushed.updated_at,
+                pushed.nonce,
+                pushed.ciphertext
+            ],
         )?;
         Ok(())
     }
@@ -346,7 +361,7 @@ pub(crate) mod contract {
         );
         assert_eq!(store.get(id).unwrap().unwrap(), sample(id, 4));
 
-        store.mark_pushed(id, 4, "t4", dirty.sync.local_seq).unwrap();
+        store.mark_pushed(&sample(id, 4), "t4", dirty.sync.local_seq).unwrap();
         let clean = store.get_with_state(id).unwrap().unwrap();
         assert_eq!((clean.sync.synced_revision, clean.sync.dirty, clean.sealed.revision), (4, false, 4));
 
@@ -361,9 +376,10 @@ pub(crate) mod contract {
         store.save_local(&sample(id, 1)).unwrap();
         let prepared = store.get_with_state(id).unwrap().unwrap();
         store.save_local(&sample(id, 2)).unwrap();
-        store.mark_pushed(id, 1, "t1", prepared.sync.local_seq).unwrap();
+        store.mark_pushed(&sample(id, 1), "t1", prepared.sync.local_seq).unwrap();
         let after = store.get_with_state(id).unwrap().unwrap();
         assert!(after.sync.dirty);
+        assert_eq!(after.sealed, sample(id, 2), "the newer local edit is kept");
         assert_eq!(after.sync.synced_revision, 1);
         assert_eq!(after.sync.remote_update_time.as_deref(), Some("t1"));
     }

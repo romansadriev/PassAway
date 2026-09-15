@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
     VK_RETURN, VK_TAB, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::clipboard;
 
@@ -33,12 +33,15 @@ pub enum AutoTypeError {
     /// The foreground window changed between capturing the target and
     /// actually sending input — refuses to type into the wrong place.
     FocusChanged,
+    /// The focused window is PassAway itself.
+    OwnWindow,
 }
 
 impl std::fmt::Display for AutoTypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AutoTypeError::FocusChanged => write!(f, "target window lost focus; auto-type aborted"),
+            AutoTypeError::OwnWindow => write!(f, "click into the other app's field first: PassAway doesn't type into its own window"),
         }
     }
 }
@@ -67,6 +70,14 @@ fn wait_for_hotkey_modifiers_released() {
     while (is_key_down(VK_CONTROL) || is_key_down(VK_MENU)) && std::time::Instant::now() < deadline {
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn belongs_to_this_process(window: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    pid == std::process::id()
 }
 
 fn ensure_focus_unchanged(expected: HWND) -> Result<(), AutoTypeError> {
@@ -205,6 +216,9 @@ pub fn autotype_credentials(username: &str, password: &str, submit: bool) -> Res
     wait_for_hotkey_modifiers_released();
 
     let target = foreground_window();
+    if belongs_to_this_process(target) {
+        return Err(AutoTypeError::OwnWindow);
+    }
     ensure_focus_unchanged(target)?;
 
     if !username.is_empty() {

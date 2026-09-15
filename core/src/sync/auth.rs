@@ -78,6 +78,7 @@ pub async fn sign_in_with_google<T: HttpTransport>(
     credential: GoogleCredential<'_>,
     now_unix: i64,
 ) -> Result<AuthSession, SyncError> {
+    config.validate().map_err(SyncError::Protocol)?;
     let (param, value) = match credential {
         GoogleCredential::IdToken(t) => ("id_token", t),
         GoogleCredential::AccessToken(t) => ("access_token", t),
@@ -108,8 +109,10 @@ fn session_from_sign_in(response: &Value, now_unix: i64) -> Result<AuthSession, 
             .map(str::to_string)
             .ok_or_else(|| SyncError::Protocol(format!("sign-in response is missing `{key}`")))
     };
+    let uid = text("localId")?;
+    super::firestore::validate_uid(&uid)?;
     Ok(AuthSession {
-        uid: text("localId")?,
+        uid,
         email: response["email"].as_str().map(str::to_string),
         id_token: text("idToken")?,
         refresh_token: text("refreshToken")?,
@@ -124,6 +127,7 @@ pub async fn refresh_session<T: HttpTransport>(
     session: &AuthSession,
     now_unix: i64,
 ) -> Result<AuthSession, SyncError> {
+    config.validate().map_err(SyncError::Protocol)?;
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", &session.refresh_token)

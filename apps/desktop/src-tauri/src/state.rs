@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use passaway_core::app::Vault;
 use passaway_core::vault::LocalStore;
+use zeroize::Zeroizing;
 
 use crate::profiles::Profiles;
 use crate::sync_service::SyncCoordinator;
@@ -16,10 +17,21 @@ pub const DEFAULT_AUTO_LOCK_SECONDS: u64 = 5 * 60;
 pub struct Session {
     pub profile: String,
     pub vault: Vault<LocalStore>,
-    /// (username, password) armed via `set_autotype_selection` for the
-    /// global hotkey. Cleared on lock.
-    pub autotype_selection: Option<(String, String)>,
+    /// Credentials armed via `set_autotype_selection` for the global hotkey.
+    /// Single use, short-lived, cleared on lock.
+    pub autotype_selection: Option<ArmedAutotype>,
 }
+
+/// An armed auto-type expires quickly and is consumed by the first hotkey
+/// press, so a later accidental Ctrl+Alt+\ in some chat window can't type a
+/// password that was armed long ago.
+pub struct ArmedAutotype {
+    pub username: Zeroizing<String>,
+    pub password: Zeroizing<String>,
+    pub armed_at: Instant,
+}
+
+pub const AUTOTYPE_ARM_WINDOW: Duration = Duration::from_secs(120);
 
 pub struct AppState {
     pub profiles: Profiles,
@@ -67,7 +79,7 @@ impl AppState {
     }
 
     pub fn set_auto_lock_seconds(&self, seconds: u64) {
-        self.auto_lock_seconds.store(seconds.max(30), Ordering::Relaxed);
+        self.auto_lock_seconds.store(seconds.clamp(30, 60 * 60), Ordering::Relaxed);
     }
 
     /// Locks the vault if unlocked and idle beyond the configured timeout.

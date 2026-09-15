@@ -61,7 +61,9 @@ class VaultRepository private constructor(context: Context) {
     suspend fun exportEncrypted(): String = io { exportEncrypted() }
 
     // Autofill (called from the autofill service's binder thread; blocking is fine there).
-    fun matchAndroidBlocking(packageName: String, webDomain: String?): List<LoginMatch> = Json.matches(vault.matchAndroid(packageName, webDomain))
+    fun matchAndroidBlocking(packageName: String, webDomain: String?, certFingerprints: List<String>): List<LoginMatch> =
+        Json.matches(vault.matchAndroid(packageName, webDomain, certFingerprints))
+    fun androidAppUrl(packageName: String, certFingerprints: List<String>): String = vault.androidAppUrl(packageName, certFingerprints)
     fun credentialsBlocking(id: String): Pair<String, String> {
         val o = org.json.JSONObject(vault.loginCredentials(id))
         return o.getString("username") to o.getString("password")
@@ -69,15 +71,16 @@ class VaultRepository private constructor(context: Context) {
     fun addLoginBlocking(inputJson: String): String = vault.addItem(inputJson).also { _revision.value++ }
 
     // Passkeys (Credential Manager provider)
-    fun passkeyRegisterWeb(options: String, origin: String, clientDataHash: ByteArray?) = vault.passkeyRegisterWeb(options, origin, clientDataHash)
+    fun passkeyRegisterWeb(options: String, origin: String, clientDataHash: ByteArray?, userVerified: Boolean) =
+        vault.passkeyRegisterWeb(options, origin, clientDataHash, userVerified)
     fun passkeyCandidatesWeb(options: String, origin: String) = vault.passkeyCandidatesWeb(options, origin)
-    fun passkeyAssertWeb(options: String, origin: String, itemId: String, clientDataHash: ByteArray?) =
-        vault.passkeyAssertWeb(options, origin, itemId, clientDataHash)
-    fun passkeyRegisterApp(options: String, packageName: String, certSha256: ByteArray, clientDataHash: ByteArray?) =
-        vault.passkeyRegisterApp(options, packageName, certSha256, clientDataHash)
+    fun passkeyAssertWeb(options: String, origin: String, itemId: String, clientDataHash: ByteArray?, userVerified: Boolean) =
+        vault.passkeyAssertWeb(options, origin, itemId, clientDataHash, userVerified)
+    fun passkeyRegisterApp(options: String, packageName: String, certSha256: ByteArray, clientDataHash: ByteArray?, userVerified: Boolean) =
+        vault.passkeyRegisterApp(options, packageName, certSha256, clientDataHash, userVerified)
     fun passkeyCandidatesApp(options: String, packageName: String, certSha256: ByteArray) = vault.passkeyCandidatesApp(options, packageName, certSha256)
-    fun passkeyAssertApp(options: String, packageName: String, certSha256: ByteArray, itemId: String, clientDataHash: ByteArray?) =
-        vault.passkeyAssertApp(options, packageName, certSha256, itemId, clientDataHash)
+    fun passkeyAssertApp(options: String, packageName: String, certSha256: ByteArray, itemId: String, clientDataHash: ByteArray?, userVerified: Boolean) =
+        vault.passkeyAssertApp(options, packageName, certSha256, itemId, clientDataHash, userVerified)
 
     // Sync
     suspend fun setSyncConfig(json: String) = changing { setSyncConfig(json) }

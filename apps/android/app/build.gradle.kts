@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -9,6 +11,14 @@ val rustAbis = listOf("arm64-v8a", "x86_64")
 val repoRoot: File = rootDir.parentFile.parentFile
 val jniLibsDir = file("src/main/jniLibs")
 val uniffiOutDir = layout.buildDirectory.dir("generated/uniffi").get().asFile
+
+// Release signing key lives outside the repository (keystore.properties is
+// git-ignored). Without it, release builds stay unsigned rather than silently
+// falling back to the debug key.
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
 
 android {
     namespace = "com.passaway.android"
@@ -24,12 +34,24 @@ android {
         ndk { abiFilters += rustAbis }
     }
 
+    signingConfigs {
+        if (!keystoreProperties.isEmpty) {
+            create("release") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Not debuggable (no run-as / debugger attach on a USB-debuggable
+            // phone), FLAG_SECURE on, signed with the private release key.
+            isDebuggable = false
             isMinifyEnabled = false
-            // Personal, sideloaded app: signed with the local debug key unless a
-            // release keystore is configured (see docs/ANDROID.md).
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

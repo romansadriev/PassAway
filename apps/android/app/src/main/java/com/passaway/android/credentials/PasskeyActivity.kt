@@ -27,6 +27,7 @@ import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
 import androidx.credentials.provider.PendingIntentHandler
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.passaway.android.security.DeviceConfirm
 import com.passaway.android.ui.ErrorText
 import com.passaway.android.ui.Muted
 import com.passaway.android.ui.PassAwayTheme
@@ -108,7 +109,9 @@ class PasskeyActivity : FragmentActivity() {
             Button(
                 onClick = {
                     action.run {
-                        val responseJson = withContext(Dispatchers.IO) { repo.passkeyRegister(caller, publicKeyRequest.requestJson, publicKeyRequest.clientDataHash) }
+                        // User verification: biometrics or the device PIN, for this very request.
+                        val verified = DeviceConfirm.confirm(this@PasskeyActivity, "Save passkey for ${rpId.ifBlank { callerLabel(caller) }}")
+                        val responseJson = withContext(Dispatchers.IO) { repo.passkeyRegister(caller, publicKeyRequest.requestJson, publicKeyRequest.clientDataHash, verified) }
                         val result = Intent()
                         PendingIntentHandler.setCreateCredentialResponse(result, CreatePublicKeyCredentialResponse(responseJson))
                         setResult(Activity.RESULT_OK, result)
@@ -151,7 +154,8 @@ class PasskeyActivity : FragmentActivity() {
             Button(
                 onClick = {
                     action.run {
-                        val responseJson = withContext(Dispatchers.IO) { repo.passkeyAssert(caller, option.requestJson, itemId, option.clientDataHash) }
+                        val verified = DeviceConfirm.confirm(this@PasskeyActivity, "Sign in to ${rpId.ifBlank { callerLabel(caller) }}")
+                        val responseJson = withContext(Dispatchers.IO) { repo.passkeyAssert(caller, option.requestJson, itemId, option.clientDataHash, verified) }
                         val result = Intent()
                         PendingIntentHandler.setGetCredentialResponse(result, GetCredentialResponse(PublicKeyCredential(responseJson)))
                         setResult(Activity.RESULT_OK, result)

@@ -42,14 +42,17 @@ const meta = (revision: number, overrides: Record<string, unknown> = {}) => ({
   kdf_profile: "Standard",
   kdf_salt: bytes(16),
   wrapped_keys: [{ method: "MasterPassword", nonce: bytes(24), wrapped: bytes(48) }],
+  meta_mac: bytes(32),
   ...overrides,
 });
 
 const ITEM = "users/alice/items/0b7e7f2e-1111-4c4c-9d9d-000000000001";
 const META = "users/alice/vaultMeta/vault";
 
-const as = (uid: string | null): Firestore =>
-  (uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).firestore() as unknown as Firestore;
+const GOOGLE = { firebase: { sign_in_provider: "google.com" }, email_verified: true };
+
+const as = (uid: string | null, token: Record<string, unknown> = GOOGLE): Firestore =>
+  (uid ? env.authenticatedContext(uid, token) : env.unauthenticatedContext()).firestore() as unknown as Firestore;
 
 async function seed(path: string, data: Record<string, unknown>) {
   await env.withSecurityRulesDisabled(async (ctx) => {
@@ -79,6 +82,19 @@ describe("ownership", () => {
 
   it("denies unauthenticated creates even with a valid shape", async () => {
     await assertFails(setDoc(doc(as(null), "users/alice/items/x"), item(1)));
+  });
+
+  it("accepts only Google sign-in with a verified e-mail", async () => {
+    await seed(ITEM, item(1));
+    const anonymous = as("alice", { firebase: { sign_in_provider: "anonymous" } });
+    const password = as("alice", { firebase: { sign_in_provider: "password" }, email_verified: true });
+    const unverified = as("alice", { firebase: { sign_in_provider: "google.com" }, email_verified: false });
+    for (const db of [anonymous, password, unverified]) {
+      await assertFails(getDoc(doc(db, ITEM)));
+      await assertFails(setDoc(doc(db, ITEM), item(2)));
+      await assertFails(setDoc(doc(db, META), meta(1)));
+    }
+    await assertSucceeds(getDoc(doc(as("alice"), ITEM)));
   });
 
   it("denies every path outside the schema", async () => {
@@ -144,6 +160,9 @@ describe("vault meta", () => {
     await assertFails(setDoc(doc(db, META), meta(1, { kdf_salt: bytes(4) })));
     await assertFails(setDoc(doc(db, META), meta(1, { wrapped_keys: [] })));
     await assertFails(setDoc(doc(db, META), meta(1, { password_hash: "never" })));
+    const { meta_mac: _mac, ...unauthenticated } = meta(1);
+    await assertFails(setDoc(doc(db, META), unauthenticated));
+    await assertFails(setDoc(doc(db, META), meta(1, { meta_mac: bytes(16) })));
     await assertFails(deleteDoc(doc(db, META)));
   });
 });

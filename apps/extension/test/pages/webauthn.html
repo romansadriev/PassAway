@@ -14,7 +14,9 @@
       // a real server would: challenge, origin, rpIdHash, flags, and the
       // ECDSA signature against the public key from registration.
       const log = (text) => (document.getElementById("log").textContent += text + "\n");
-      const rpId = new URLSearchParams(location.search).get("rp") || location.hostname;
+      const params = new URLSearchParams(location.search);
+      const rpId = params.get("rp") || location.hostname;
+      const uv = params.get("uv") || "preferred";
       const enc = new TextEncoder();
       const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       const sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data));
@@ -32,6 +34,7 @@
         const bytes = new Uint8Array(authData);
         if (!equal(bytes.slice(0, 32), await sha256(enc.encode(rpId)))) throw new Error("bad rpIdHash");
         if (!(bytes[32] & 0x01)) throw new Error("user presence flag missing");
+        if (uv === "required" && !(bytes[32] & 0x04)) throw new Error("user verification flag missing");
         return bytes;
       }
 
@@ -66,7 +69,7 @@
               user: { id: enc.encode("user-1"), name: "alice@example.com", displayName: "Alice" },
               challenge,
               pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-              authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
+              authenticatorSelection: { residentKey: "required", userVerification: uv },
               timeout: 60000,
             },
           });
@@ -88,7 +91,7 @@
         try {
           const challenge = crypto.getRandomValues(new Uint8Array(32));
           const assertion = await navigator.credentials.get({
-            publicKey: { challenge, rpId, allowCredentials: [{ type: "public-key", id: registered.rawId }], timeout: 60000 },
+            publicKey: { challenge, rpId, allowCredentials: [{ type: "public-key", id: registered.rawId }], userVerification: uv, timeout: 60000 },
           });
           checkClientData(assertion.response.clientDataJSON, "webauthn.get", challenge);
           const authData = await checkAuthData(assertion.response.authenticatorData);
@@ -104,6 +107,8 @@
           document.body.dataset.login = "error:" + error.name;
         }
       };
+      // ?auto=1: a page trying to open passkey prompts without any user gesture.
+      if (params.get("auto") === "1") setTimeout(() => document.getElementById("register").onclick(), 300);
     </script>
   </body>
 </html>

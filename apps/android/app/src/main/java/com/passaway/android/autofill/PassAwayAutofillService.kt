@@ -45,7 +45,8 @@ class PassAwayAutofillService : AutofillService() {
         if (!repo.isUnlocked()) return callback.onFailure("Unlock PassAway to save this login")
         val webDomain = trustedWebDomain(this, packageName, fields)
         val title = webDomain ?: appLabel(this, packageName)
-        val url = if (webDomain != null) "https://$webDomain" else "androidapp://$packageName"
+        // Logins captured from an app are pinned to its signing certificate.
+        val url = if (webDomain != null) "https://$webDomain" else repo.androidAppUrl(packageName, TrustedApps.signingCertFingerprints(this, packageName))
         runCatching { repo.addLoginBlocking(Json.loginInput(title, fields.usernameValue.orEmpty(), password, url, null, null)) }
             .onSuccess { callback.onSuccess() }
             .onFailure { callback.onFailure(VaultRepository.describe(it)) }
@@ -82,7 +83,8 @@ object AutofillResponses {
             response.setAuthentication(fields.ids.toTypedArray(), sender, presentation(context, context.getString(R.string.autofill_locked), webDomain ?: ""))
             hasContent = true
         } else {
-            val matches = runCatching { repo.matchAndroidBlocking(packageName, webDomain) }.getOrDefault(emptyList())
+            val certs = TrustedApps.signingCertFingerprints(context, packageName)
+            val matches = runCatching { repo.matchAndroidBlocking(packageName, webDomain, certs) }.getOrDefault(emptyList())
             for (match in matches.take(6)) {
                 val (username, password) = runCatching { repo.credentialsBlocking(match.id) }.getOrNull() ?: continue
                 val dataset = Dataset.Builder(presentation(context, match.title, match.username))

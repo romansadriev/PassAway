@@ -42,15 +42,18 @@ pub async fn sync_items<S: ItemStore, R: Remote>(store: &S, vault_key: &VaultKey
         let mut any_rejected = false;
         for item in pending {
             let revision = item.sync.synced_revision + 1;
-            let mut outgoing = item.sealed.clone();
-            outgoing.revision = revision;
+            // The revision is authenticated (AAD v3), so the outgoing version
+            // is re-sealed at exactly the revision it will have on the server.
+            let mut record = vault::unseal_item(vault_key, &item.sealed)?;
+            record.revision = revision;
+            let outgoing = vault::seal_item(vault_key, &record)?;
             let precondition = match (&item.sync.remote_update_time, item.sync.synced_revision) {
                 (Some(update_time), synced) if synced > 0 => Precondition::UpdateTime(update_time.clone()),
                 _ => Precondition::MustNotExist,
             };
             match remote.commit_item(&outgoing, &precondition).await? {
                 CommitOutcome::Committed { update_time } => {
-                    store.mark_pushed(item.sealed.id, revision, &update_time, item.sync.local_seq)?;
+                    store.mark_pushed(&outgoing, &update_time, item.sync.local_seq)?;
                     report.pushed += 1;
                 }
                 CommitOutcome::Rejected => any_rejected = true,
@@ -231,6 +234,7 @@ pub fn record_adopted_meta<S: ItemStore>(store: &S, remote: &RemoteMeta) -> Resu
 
 fn replace_synced_wrappings(local: &mut VaultMeta, remote: &VaultMeta) {
     local.kdf_params = remote.kdf_params.clone();
+    local.meta_mac = remote.meta_mac.clone();
     local
         .wrapped_keys
         .retain(|w| !matches!(w.method, WrapMethod::MasterPassword | WrapMethod::RecoveryKey));
@@ -243,7 +247,9 @@ fn replace_synced_wrappings(local: &mut VaultMeta, remote: &VaultMeta) {
     );
 }
 
-pub async fn sync_meta<S: ItemStore, R: Remote>(store: &S, local: &mut VaultMeta, remote: &R) -> Result<MetaSyncOutcome, SyncError> {
+/// Syncs the vault meta. Everything uploaded is MAC'd under the vault key;
+/// remote meta is only adopted if its MAC verifies under the same key.
+pub async fn sync_meta<S: ItemStore, R: Remote>(store: &S, local: &mut VaultMeta, vault_key: &VaultKey, remote: &R) -> Result<MetaSyncOutcome, SyncError> {
     let local_vault_id = local
         .vault_id
         .clone()
@@ -253,6 +259,7 @@ pub async fn sync_meta<S: ItemStore, R: Remote>(store: &S, local: &mut VaultMeta
 
     for _ in 0..MAX_ROUNDS {
         let Some(current) = remote.get_meta().await? else {
+            local.seal_mac(vault_key);
             match remote.commit_meta(local, 1, &Precondition::MustNotExist).await? {
                 CommitOutcome::Committed { update_time } => {
                     store.set_setting(META_SYNCED_REVISION, "1")?;
@@ -271,6 +278,9 @@ pub async fn sync_meta<S: ItemStore, R: Remote>(store: &S, local: &mut VaultMeta
         }
 
         if current.revision > synced_revision {
+            if !current.meta.verify_mac(vault_key) {
+                return Err(SyncError::MetaAuthentication);
+            }
             replace_synced_wrappings(local, &current.meta);
             record_adopted_meta(store, &current)?;
             return Ok(if dirty { MetaSyncOutcome::ConflictRemoteKept } else { MetaSyncOutcome::Adopted });
@@ -284,6 +294,7 @@ pub async fn sync_meta<S: ItemStore, R: Remote>(store: &S, local: &mut VaultMeta
         }
 
         let revision = current.revision + 1;
+        local.seal_mac(vault_key);
         match remote.commit_meta(local, revision, &Precondition::UpdateTime(current.update_time.clone())).await? {
             CommitOutcome::Committed { update_time } => {
                 store.set_setting(META_SYNCED_REVISION, &revision.to_string())?;
@@ -554,12 +565,13 @@ mod tests {
         *remote.before_commit.borrow_mut() = Some(Box::new(move |fs: &FakeFirestore| {
             let a = unsafe { &*a_ptr };
             let pending = a.get_with_state(id).unwrap().unwrap();
-            let mut outgoing = pending.sealed.clone();
-            outgoing.revision = 2;
+            let mut record = vault::unseal_item(&key(), &pending.sealed).unwrap();
+            record.revision = 2;
+            let outgoing = vault::seal_item(&key(), &record).unwrap();
             let precondition = Precondition::UpdateTime(pending.sync.remote_update_time.clone().unwrap());
             let outcome = pollster::block_on(fs.commit_item(&outgoing, &precondition)).unwrap();
             if let CommitOutcome::Committed { update_time } = outcome {
-                a.mark_pushed(id, 2, &update_time, pending.sync.local_seq).unwrap();
+                a.mark_pushed(&outgoing, &update_time, pending.sync.local_seq).unwrap();
             }
         }));
         let report = sync(&b, &remote);
@@ -614,6 +626,28 @@ mod tests {
     }
 
     #[test]
+    fn replayed_old_version_at_a_newer_revision_is_rejected() {
+        let remote = FakeFirestore::default();
+        let a = MemoryStore::new();
+        let id = add(&a, login("Bank", "old-password"));
+        sync(&a, &remote);
+        let first = remote.items.borrow()[&id].clone();
+        edit(&a, id, login("Bank", "new-password"));
+        sync(&a, &remote);
+
+        // Someone with write access replays version 1 as revision 3.
+        let mut replay = first;
+        replay.sealed.revision = 3;
+        replay.update_time = remote.tick();
+        remote.items.borrow_mut().insert(id, replay);
+        assert_eq!(sync(&a, &remote).rejected_remote, 1);
+        assert_eq!(active_titles(&a), vec!["Bank=new-password"]);
+        let b = MemoryStore::new();
+        assert_eq!(sync(&b, &remote).rejected_remote, 1, "a new device must not accept it either");
+        assert!(active_titles(&b).is_empty());
+    }
+
+    #[test]
     fn items_missing_remotely_are_recreated() {
         let remote = FakeFirestore::default();
         let a = MemoryStore::new();
@@ -641,7 +675,7 @@ mod tests {
         let mut meta_a = meta_with_password(&vault_key, 1);
         let device_wrap = envelope::wrap_with_device_key(&crate::crypto::DeviceKeyMaterial::new([5u8; 32]), &vault_key, crate::crypto::DevicePlatform::Windows).unwrap();
         meta_a.wrapped_keys.push(device_wrap);
-        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &remote)).unwrap(), MetaSyncOutcome::Uploaded);
+        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &vault_key, &remote)).unwrap(), MetaSyncOutcome::Uploaded);
         assert_eq!(remote.meta.borrow().as_ref().unwrap().meta.wrapped_keys.len(), 1, "device wrap must stay local");
 
         // Device B joins, then the password is changed on A.
@@ -650,19 +684,29 @@ mod tests {
         let new_master = envelope::wrap_with_master_key(&MasterKey::new([2u8; 32]), &vault_key).unwrap();
         meta_a.upsert(new_master);
         mark_meta_dirty(&a).unwrap();
-        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &remote)).unwrap(), MetaSyncOutcome::Uploaded);
-        assert_eq!(pollster::block_on(sync_meta(&b, &mut meta_b, &remote)).unwrap(), MetaSyncOutcome::Adopted);
+        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &vault_key, &remote)).unwrap(), MetaSyncOutcome::Uploaded);
+        assert_eq!(pollster::block_on(sync_meta(&b, &mut meta_b, &vault_key, &remote)).unwrap(), MetaSyncOutcome::Adopted);
         let unwrapped = envelope::unwrap_with_master_key(&MasterKey::new([2u8; 32]), meta_b.find(WrapMethod::MasterPassword).unwrap()).unwrap();
         assert_eq!(unwrapped.expose(), vault_key.expose());
         assert_eq!(meta_a.wrapped_keys.len(), 2, "A keeps its device wrap");
-        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &remote)).unwrap(), MetaSyncOutcome::Unchanged);
+        assert_eq!(pollster::block_on(sync_meta(&a, &mut meta_a, &vault_key, &remote)).unwrap(), MetaSyncOutcome::Unchanged);
 
         let c = MemoryStore::new();
         let mut other = meta_with_password(&VaultKey::new([7u8; 32]), 3);
         other.vault_id = Some("vault-2".into());
         assert!(matches!(
-            pollster::block_on(sync_meta(&c, &mut other, &remote)),
+            pollster::block_on(sync_meta(&c, &mut other, &VaultKey::new([7u8; 32]), &remote)),
             Err(SyncError::DifferentVault { remote_vault_id }) if remote_vault_id == "vault-1"
         ));
+
+        // Someone with write access swaps in their own wrapping: B refuses it.
+        let mut forged = remote.meta.borrow().clone().unwrap();
+        forged.meta.wrapped_keys[0] = envelope::wrap_with_master_key(&MasterKey::new([9u8; 32]), &VaultKey::new([8u8; 32])).unwrap();
+        forged.revision += 1;
+        forged.update_time = remote.tick();
+        *remote.meta.borrow_mut() = Some(forged);
+        let before = serde_json::to_string(&meta_b).unwrap();
+        assert!(matches!(pollster::block_on(sync_meta(&b, &mut meta_b, &vault_key, &remote)), Err(SyncError::MetaAuthentication)));
+        assert_eq!(serde_json::to_string(&meta_b).unwrap(), before, "nothing adopted");
     }
 }

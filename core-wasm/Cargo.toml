@@ -1,6 +1,7 @@
 [package]
 name = "passaway-core-wasm"
 version = "0.1.0"
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 description = "wasm-bindgen wrapper over passaway-core for the Chrome extension"

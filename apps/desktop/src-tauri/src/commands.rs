@@ -10,8 +10,9 @@ use std::fmt::Display;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use passaway_core::app::{AppError, ImportSummary, ItemDetail, ItemInput, ItemSummary, Vault};
 use passaway_core::crypto::{envelope, DeviceKeyMaterial, DevicePlatform, KdfProfile, WrapMethod};
@@ -21,7 +22,7 @@ use passaway_core::totp::TotpCode;
 use passaway_core::vault::{ItemStore, LocalStore, VaultItem, VaultMeta};
 
 use crate::profiles::{ProfileInfo, LOCAL_PROFILE};
-use crate::state::{AppState, Session};
+use crate::state::{AppState, ArmedAutotype, Session, AUTOTYPE_ARM_WINDOW};
 use crate::sync_service::{self, ConnectResult, SyncStatus};
 use crate::{autotype, clipboard, dpapi};
 
@@ -131,6 +132,7 @@ pub fn switch_profile(id: String, state: State<AppState>) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn init_vault(app: AppHandle, password: String) -> CmdResult<String> {
+    let password = Zeroizing::new(password);
     blocking(&app, move |state| {
         let profile = state.active_profile();
         if state.profiles.vault_exists(&profile) {
@@ -146,6 +148,7 @@ pub async fn init_vault(app: AppHandle, password: String) -> CmdResult<String> {
 
 #[tauri::command]
 pub async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
+    let password = Zeroizing::new(password);
     blocking(&app, move |state| {
         let profile = state.active_profile();
         let meta = state.profiles.load_meta(&profile)?;
@@ -166,6 +169,7 @@ pub fn lock(state: State<AppState>) {
 
 #[tauri::command]
 pub async fn recover_with_kit(app: AppHandle, mnemonic: String, new_password: String) -> CmdResult<()> {
+    let (mnemonic, new_password) = (Zeroizing::new(mnemonic), Zeroizing::new(new_password));
     blocking(&app, move |state| {
         let profile = state.active_profile();
         let meta = state.profiles.load_meta(&profile)?;
@@ -179,6 +183,7 @@ pub async fn recover_with_kit(app: AppHandle, mnemonic: String, new_password: St
 
 #[tauri::command]
 pub async fn change_master_password(app: AppHandle, current: String, new_password: String) -> CmdResult<()> {
+    let (current, new_password) = (Zeroizing::new(current), Zeroizing::new(new_password));
     blocking(&app, move |state| {
         state.touch_activity();
         let mut guard = state.session.lock().unwrap();
@@ -319,8 +324,13 @@ pub async fn quick_unlock(app: AppHandle) -> CmdResult<()> {
             .find(WrapMethod::DeviceKeystore(DevicePlatform::Windows))
             .ok_or("quick unlock is not enabled for this vault")?
             .clone();
-        let protected = std::fs::read(state.profiles.device_key_path(&profile)?).map_err(|_| "quick unlock is not enabled on this PC")?;
-        let mut raw = dpapi::unprotect(&protected)?;
+        let key_path = state.profiles.device_key_path(&profile)?;
+        let protected = std::fs::read(&key_path).map_err(|_| "quick unlock is not enabled on this PC")?;
+        let (mut raw, legacy) = dpapi::unprotect(&protected)?;
+        if legacy {
+            // Written before app-specific DPAPI entropy existed: upgrade in place.
+            std::fs::write(&key_path, dpapi::protect(&raw)?).map_err(err)?;
+        }
         let bytes: Result<[u8; 32], _> = raw.as_slice().try_into();
         raw.zeroize();
         let device_key = DeviceKeyMaterial::new(bytes.map_err(|_| "corrupted device key")?);
@@ -342,7 +352,11 @@ pub fn set_autotype_selection(id: String, state: State<AppState>) -> CmdResult<(
     let session = guard.as_mut().ok_or("vault is locked")?;
     match session.vault.item(&id).map_err(err)? {
         VaultItem::Login { username, password, .. } => {
-            session.autotype_selection = Some((username, password));
+            session.autotype_selection = Some(ArmedAutotype {
+                username: Zeroizing::new(username),
+                password: Zeroizing::new(password),
+                armed_at: std::time::Instant::now(),
+            });
             Ok(())
         }
         _ => Err("only login items support auto-type".into()),
@@ -351,50 +365,92 @@ pub fn set_autotype_selection(id: String, state: State<AppState>) -> CmdResult<(
 
 pub fn trigger_autotype(state: &AppState) -> CmdResult<()> {
     state.touch_activity();
-    let (username, password) = {
-        let guard = state.session.lock().unwrap();
-        let session = guard.as_ref().ok_or("vault is locked")?;
+    let armed = {
+        let mut guard = state.session.lock().unwrap();
+        let session = guard.as_mut().ok_or("vault is locked")?;
+        // Consumed by this press whatever happens next.
         session
             .autotype_selection
-            .clone()
+            .take()
             .ok_or("No item is armed. Open an item and click \"Set for auto-type\" first, then focus the target field and press the hotkey again.")?
     };
-    autotype::autotype_credentials(&username, &password, false).map_err(err)
+    if armed.armed_at.elapsed() > AUTOTYPE_ARM_WINDOW {
+        return Err("Auto-type expired (it stays armed for 2 minutes). Click \"Set for auto-type\" again.".into());
+    }
+    autotype::autotype_credentials(&armed.username, &armed.password, false).map_err(err)
 }
 
 // ---------------------------------------------------------------------------
 // Import / export
 
-fn read_text_file(path: &str) -> CmdResult<String> {
+fn read_text_file(path: &std::path::Path) -> CmdResult<Zeroizing<String>> {
     let len = std::fs::metadata(path).map_err(err)?.len();
     if len > MAX_IMPORT_BYTES {
         return Err("file is too large to import".into());
     }
-    String::from_utf8(std::fs::read(path).map_err(err)?).map_err(|_| "file is not UTF-8 text".into())
+    String::from_utf8(std::fs::read(path).map_err(err)?)
+        .map(Zeroizing::new)
+        .map_err(|_| "file is not UTF-8 text".into())
 }
 
+/// File paths never come from the webview: the native dialog runs here, so
+/// even a compromised frontend can't read or write arbitrary files.
+fn pick_file(app: &AppHandle, filter_name: &str, extensions: &[&str]) -> Option<std::path::PathBuf> {
+    app.dialog()
+        .file()
+        .add_filter(filter_name, extensions)
+        .blocking_pick_file()
+        .and_then(|path| path.into_path().ok())
+}
+
+/// Returns `None` if the user cancelled the file dialog.
 #[tauri::command]
-pub async fn import_file(app: AppHandle, path: String) -> CmdResult<ImportSummary> {
+pub async fn import_file(app: AppHandle) -> CmdResult<Option<ImportSummary>> {
+    let dialogs = app.clone();
     blocking(&app, move |state| {
+        let Some(path) = pick_file(&dialogs, "Password manager export", &["json", "csv", "xml"]) else {
+            return Ok(None);
+        };
         let content = read_text_file(&path)?;
-        change_vault(state, |v| v.import(&content))
+        change_vault(state, |v| v.import(&content)).map(Some)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn import_encrypted_file(app: AppHandle, path: String, password: String) -> CmdResult<ImportSummary> {
+pub async fn import_encrypted_file(app: AppHandle, password: String) -> CmdResult<Option<ImportSummary>> {
+    let password = Zeroizing::new(password);
+    let dialogs = app.clone();
     blocking(&app, move |state| {
+        let Some(path) = pick_file(&dialogs, "PassAway encrypted backup", &["json"]) else {
+            return Ok(None);
+        };
         let content = read_text_file(&path)?;
-        change_vault(state, |v| v.import_encrypted(&content, &password))
+        change_vault(state, |v| v.import_encrypted(&content, &password)).map(Some)
     })
     .await
 }
 
+/// Returns `false` if the user cancelled the save dialog.
 #[tauri::command]
-pub fn export_encrypted_file(path: String, state: State<AppState>) -> CmdResult<()> {
-    let json = with_vault(&state, |v| v.export_encrypted())?;
-    std::fs::write(path, json).map_err(err)
+pub async fn export_encrypted_file(app: AppHandle) -> CmdResult<bool> {
+    let dialogs = app.clone();
+    blocking(&app, move |state| {
+        let json = with_vault(state, |v| v.export_encrypted())?;
+        let Some(path) = dialogs
+            .dialog()
+            .file()
+            .set_file_name("passaway-backup.json")
+            .add_filter("PassAway encrypted backup", &["json"])
+            .blocking_save_file()
+            .and_then(|path| path.into_path().ok())
+        else {
+            return Ok(false);
+        };
+        std::fs::write(path, json).map_err(err)?;
+        Ok(true)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +504,7 @@ pub async fn sign_in(app: AppHandle, emulator_email: Option<String>) -> CmdResul
 /// vault (used when the account already had a vault of its own).
 #[tauri::command]
 pub async fn merge_local_vault(app: AppHandle, local_password: String) -> CmdResult<ImportSummary> {
+    let local_password = Zeroizing::new(local_password);
     blocking(&app, move |state| {
         let meta = state.profiles.load_meta(LOCAL_PROFILE).map_err(|_| "there is no local vault on this PC")?;
         let local = Vault::unlock(meta, &local_password, open_store(state, LOCAL_PROFILE)?).map_err(err)?;

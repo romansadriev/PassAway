@@ -13,7 +13,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const extensionDir = path.join(root, "dist");
 const pagesDir = path.join(root, "test", "pages");
 const PORT = 8757;
-const MASTER = "e2e master password";
+const MASTER = "e2e marble canyon 4471";
 
 const server = http.createServer(async (req, res) => {
   const file = path.join(pagesDir, path.basename(new URL(req.url, "http://x").pathname));
@@ -56,7 +56,7 @@ try {
 
   await step("create vault in the popup", async () => {
     await popup.goto(popupUrl);
-    await popup.getByPlaceholder("Master password (8+ characters)").fill(MASTER);
+    await popup.getByPlaceholder("Master password (12+ characters)").fill(MASTER);
     await popup.getByPlaceholder("Confirm master password").fill(MASTER);
     await popup.getByRole("button", { name: "Create vault" }).click();
     await popup.getByText("Recovery kit").waitFor({ timeout: 60_000 });
@@ -156,6 +156,35 @@ try {
     await page.waitForTimeout(3000);
     context.off("page", onPage);
     assert.equal(opened, false, "PassAway must not offer to create a passkey for a mismatched rp_id");
+    await page.close();
+  });
+
+  await step("user verification required by a site needs the master password (UV flag checked by the RP)", async () => {
+    const page = await context.newPage();
+    await page.goto(`http://localhost:${PORT}/webauthn.html?uv=required`);
+    const approval = context.waitForEvent("page", { predicate: (p) => p.url().includes("popup.html#passkey="), timeout: 15_000 });
+    await page.click("#register");
+    const window = await approval;
+    const password = window.getByPlaceholder("Master password (required by this site)");
+    await password.fill("not the master password");
+    await window.getByRole("button", { name: "Save passkey in PassAway" }).click();
+    await window.getByText("wrong master password").waitFor();
+    await password.fill(MASTER);
+    await window.getByRole("button", { name: "Save passkey in PassAway" }).click();
+    await page.waitForFunction(() => document.body.dataset.register !== "pending", null, { timeout: 30_000 });
+    assert.equal(await page.evaluate(() => document.body.dataset.register), "ok", await page.locator("#log").textContent());
+    await page.close();
+  });
+
+  await step("pages can't open passkey prompts without a user gesture", async () => {
+    const page = await context.newPage();
+    let opened = false;
+    const onPage = (p) => p.url().includes("popup.html#passkey=") && (opened = true);
+    context.on("page", onPage);
+    await page.goto(`http://localhost:${PORT}/webauthn.html?auto=1`);
+    await page.waitForTimeout(3000);
+    context.off("page", onPage);
+    assert.equal(opened, false);
     await page.close();
   });
 

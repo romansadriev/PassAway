@@ -118,7 +118,7 @@ private fun SecuritySection(repo: VaultRepository, activity: FragmentActivity, s
 
         Text("Change master password")
         PasswordField(current, { current = it }, "Current password")
-        PasswordField(next, { next = it }, "New password (8+ characters)")
+        PasswordField(next, { next = it }, "New password (12+ characters)")
         Button(
             onClick = {
                 action.run {

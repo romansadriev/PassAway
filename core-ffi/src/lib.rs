@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::json;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use passaway_core::app::{webauthn, AppError, Caller, ItemInput, Vault};
 use passaway_core::clock::now_unix;
-use passaway_core::crypto::{cipher, envelope, DeviceKeyMaterial, DevicePlatform, KdfProfile, VaultKey, WrapMethod};
+use passaway_core::crypto::{cipher, envelope, DeviceKeyMaterial, DevicePlatform, KdfProfile, WrapMethod};
 use passaway_core::generator::{self, PasswordPolicy};
 use passaway_core::sync::auth::{self, AuthSession, GoogleCredential};
 use passaway_core::sync::http_native::UreqTransport;
@@ -311,6 +311,7 @@ impl PassAwayVault {
     // --- lifecycle -----------------------------------------------------------
 
     pub fn create_vault(&self, password: String) -> Result<String> {
+        let password = Zeroizing::new(password);
         if self.load_meta().is_some() {
             return Err(failed("a vault already exists on this device"));
         }
@@ -321,6 +322,7 @@ impl PassAwayVault {
     }
 
     pub fn unlock(&self, password: String) -> Result<()> {
+        let password = Zeroizing::new(password);
         let meta = self.load_meta().ok_or_else(|| failed("no vault on this device"))?;
         let mut vault = Vault::unlock(meta, &password, self.open_store()?)?;
         if vault.meta_mut().ensure_vault_id() {
@@ -378,6 +380,7 @@ impl PassAwayVault {
     }
 
     pub fn recover(&self, words: String, new_password: String) -> Result<()> {
+        let (words, new_password) = (Zeroizing::new(words), Zeroizing::new(new_password));
         let meta = self.load_meta().ok_or_else(|| failed("no vault on this device"))?;
         let vault = Vault::recover(meta, words.trim(), &new_password, self.open_store()?)?;
         self.save_meta(vault.meta())?;
@@ -385,6 +388,7 @@ impl PassAwayVault {
     }
 
     pub fn change_master_password(&self, current: String, new_password: String) -> Result<()> {
+        let (current, new_password) = (Zeroizing::new(current), Zeroizing::new(new_password));
         let mut guard = self.vault.lock().unwrap();
         let vault = guard.as_mut().ok_or(FfiError::Locked)?;
         vault.change_master_password(&current, &new_password)?;
@@ -445,9 +449,17 @@ impl PassAwayVault {
 
     /// `web_domain` must only be passed for trusted browsers (the app checks
     /// the requesting package against its allowlist first).
-    pub fn match_android(&self, package_name: String, web_domain: Option<String>) -> Result<String> {
-        let matches = self.with_vault(|v| v.match_android(&package_name, web_domain.as_deref()))?;
+    /// `cert_fingerprints`: SHA-256 of the requesting app's *current* signing
+    /// certificates (PackageManager `apkContentsSigners`).
+    pub fn match_android(&self, package_name: String, web_domain: Option<String>, cert_fingerprints: Vec<String>) -> Result<String> {
+        let matches = self.with_vault(|v| v.match_android(&package_name, web_domain.as_deref(), &cert_fingerprints))?;
         serde_json::to_string(&matches).map_err(failed)
+    }
+
+    /// The URL to save for a login captured from a native app, pinning its
+    /// signing certificate(s).
+    pub fn android_app_url(&self, package_name: String, cert_fingerprints: Vec<String>) -> String {
+        passaway_core::autofill::android_app_url(&package_name, &cert_fingerprints)
     }
 
     pub fn login_credentials(&self, id: String) -> Result<String> {
@@ -459,9 +471,9 @@ impl PassAwayVault {
 
     // --- passkeys ------------------------------------------------------------
 
-    pub fn passkey_register_web(&self, options_json: String, origin: String, client_data_hash: Option<Vec<u8>>) -> Result<String> {
+    pub fn passkey_register_web(&self, options_json: String, origin: String, client_data_hash: Option<Vec<u8>>, user_verified: bool) -> Result<String> {
         let hash = hash32(client_data_hash)?;
-        self.with_vault(|v| v.passkey_register(&options_json, &origin, hash))
+        self.with_vault(|v| v.passkey_register(&options_json, &origin, hash, user_verified))
     }
 
     pub fn passkey_candidates_web(&self, options_json: String, origin: String) -> Result<String> {
@@ -469,16 +481,23 @@ impl PassAwayVault {
         serde_json::to_string(&candidates).map_err(failed)
     }
 
-    pub fn passkey_assert_web(&self, options_json: String, origin: String, item_id: String, client_data_hash: Option<Vec<u8>>) -> Result<String> {
+    pub fn passkey_assert_web(&self, options_json: String, origin: String, item_id: String, client_data_hash: Option<Vec<u8>>, user_verified: bool) -> Result<String> {
         let hash = hash32(client_data_hash)?;
-        self.with_vault(|v| v.passkey_assert(&options_json, &origin, &item_id, hash))
+        self.with_vault(|v| v.passkey_assert(&options_json, &origin, &item_id, hash, user_verified))
     }
 
-    pub fn passkey_register_app(&self, options_json: String, package_name: String, cert_sha256: Vec<u8>, client_data_hash: Option<Vec<u8>>) -> Result<String> {
+    pub fn passkey_register_app(
+        &self,
+        options_json: String,
+        package_name: String,
+        cert_sha256: Vec<u8>,
+        client_data_hash: Option<Vec<u8>>,
+        user_verified: bool,
+    ) -> Result<String> {
         let hash = hash32(client_data_hash)?;
         let links = self.fetch_asset_links(&Self::app_rp_id(&options_json, true)?)?;
         let caller = Caller::AndroidApp { package: &package_name, cert_sha256: &cert_sha256, asset_links_json: &links };
-        self.with_vault(|v| v.passkey_register_as(&options_json, &caller, hash))
+        self.with_vault(|v| v.passkey_register_as(&options_json, &caller, hash, user_verified))
     }
 
     pub fn passkey_candidates_app(&self, options_json: String, package_name: String, cert_sha256: Vec<u8>) -> Result<String> {
@@ -495,11 +514,12 @@ impl PassAwayVault {
         cert_sha256: Vec<u8>,
         item_id: String,
         client_data_hash: Option<Vec<u8>>,
+        user_verified: bool,
     ) -> Result<String> {
         let hash = hash32(client_data_hash)?;
         let links = self.fetch_asset_links(&Self::app_rp_id(&options_json, false)?)?;
         let caller = Caller::AndroidApp { package: &package_name, cert_sha256: &cert_sha256, asset_links_json: &links };
-        self.with_vault(|v| v.passkey_assert_as(&options_json, &caller, &item_id, hash))
+        self.with_vault(|v| v.passkey_assert_as(&options_json, &caller, &item_id, hash, user_verified))
     }
 
     // --- sync ----------------------------------------------------------------
@@ -549,6 +569,7 @@ impl PassAwayVault {
     }
 
     pub fn join_account_vault(&self, password: String) -> Result<()> {
+        let password = Zeroizing::new(password);
         let remote = self
             .pending
             .lock()
@@ -598,13 +619,11 @@ impl PassAwayVault {
         };
         let snapshot = {
             let guard = self.vault.lock().unwrap();
-            guard.as_ref().map(|v| (*v.vault_key().expose(), v.meta().clone()))
+            guard.as_ref().map(|v| (v.vault_key().duplicate(), v.meta().clone()))
         };
-        let Some((mut key_bytes, meta_snapshot)) = snapshot else {
+        let Some((vault_key, meta_snapshot)) = snapshot else {
             return Err(FfiError::Locked);
         };
-        let vault_key = VaultKey::new(key_bytes);
-        key_bytes.zeroize();
 
         let result = (|| -> std::result::Result<(), FfiError> {
             let transport = UreqTransport::new();
@@ -667,13 +686,13 @@ mod tests {
     fn lifecycle_device_unlock_and_sealed_session() {
         let vault = temp_vault();
         assert!(matches!(vault.list_items(), Err(FfiError::Locked)));
-        let words = vault.create_vault("android master password".into()).unwrap();
+        let words = vault.create_vault("android fennel crest 2279".into()).unwrap();
         assert_eq!(words.split(' ').count(), 12);
         let id = vault
             .add_item(r#"{"kind":"login","title":"Bank","username":"u","password":"p","url":"androidapp://com.bank.app"}"#.into())
             .unwrap();
-        assert!(vault.match_android("com.bank.app".into(), None).unwrap().contains(&id));
-        assert_eq!(vault.match_android("com.evil.app".into(), None).unwrap(), "[]");
+        assert!(vault.match_android("com.bank.app".into(), None, vec![]).unwrap().contains(&id));
+        assert_eq!(vault.match_android("com.evil.app".into(), None, vec![]).unwrap(), "[]");
         assert!(vault.login_credentials(id.clone()).unwrap().contains("\"password\":\"p\""));
 
         let device_key = vault.enable_device_unlock().unwrap();

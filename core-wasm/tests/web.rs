@@ -23,7 +23,7 @@ fn csprng_is_backed_by_crypto_get_random_values() {
 
 #[wasm_bindgen_test]
 fn vault_lifecycle_in_wasm() {
-    let vault = WasmVault::create("wasm test password", true).unwrap();
+    let vault = WasmVault::create("wasm-test cedar river 7741", true).unwrap();
     let words = vault.take_recovery_words().unwrap();
     assert_eq!(words.split(' ').count(), 12);
     assert!(vault.take_recovery_words().is_none(), "recovery words are handed out once");
@@ -35,7 +35,7 @@ fn vault_lifecycle_in_wasm() {
     let store = vault.store_json().unwrap();
     assert!(!store.contains("GitHub"), "persisted store must be ciphertext only");
 
-    let reopened = WasmVault::unlock(&meta, Some(store.clone()), "wasm test password").unwrap();
+    let reopened = WasmVault::unlock(&meta, Some(store.clone()), "wasm-test cedar river 7741").unwrap();
     let list: serde_json::Value = serde_json::from_str(&reopened.list().unwrap()).unwrap();
     assert_eq!(list[0]["id"], id.as_str());
     assert!(list[0]["updated_at"].as_i64().unwrap() > 1_600_000_000, "Date.now()-based clock works");
@@ -51,10 +51,10 @@ fn vault_lifecycle_in_wasm() {
 
 #[wasm_bindgen_test]
 fn passkey_origin_mismatch_is_rejected_in_wasm() {
-    let vault = WasmVault::create("wasm test password", true).unwrap();
+    let vault = WasmVault::create("wasm-test cedar river 7741", true).unwrap();
     let create = r#"{"rp":{"id":"example.com"},"user":{"id":"dQ","name":"u"},"challenge":"Yw","pubKeyCredParams":[{"type":"public-key","alg":-7}]}"#;
-    assert!(vault.passkey_register(create, "https://evil.example.net").is_err());
-    let registered: serde_json::Value = serde_json::from_str(&vault.passkey_register(create, "https://login.example.com").unwrap()).unwrap();
+    assert!(vault.passkey_register(create, "https://evil.example.net", true).is_err());
+    let registered: serde_json::Value = serde_json::from_str(&vault.passkey_register(create, "https://login.example.com", true).unwrap()).unwrap();
     let get = r#"{"challenge":"Yw","rpId":"example.com"}"#;
     assert!(vault.passkey_candidates(get, "https://evil.com").is_err());
     let candidates: serde_json::Value = serde_json::from_str(&vault.passkey_candidates(get, "https://example.com").unwrap()).unwrap();

@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn imports_all_supported_item_types_and_passkeys() {
-        let created = passkey::create_credential("https://example.com", "example.com", &[], &[0u8; 32]).unwrap();
+        let created = passkey::create_credential("https://example.com", "example.com", &[], &[0u8; 32], true).unwrap();
         let key_b64 = URL_SAFE_NO_PAD.encode(&created.private_key_pkcs8);
         let json = format!(
             r#"{{

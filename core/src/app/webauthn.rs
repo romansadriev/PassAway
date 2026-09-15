@@ -21,6 +21,15 @@ pub struct CreationOptions {
     pub pub_key_cred_params: Vec<CredentialParameter>,
     #[serde(default)]
     pub exclude_credentials: Vec<CredentialDescriptor>,
+    #[serde(default)]
+    pub authenticator_selection: Option<AuthenticatorSelection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticatorSelection {
+    #[serde(default)]
+    pub user_verification: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +64,8 @@ pub struct RequestOptions {
     pub rp_id: Option<String>,
     #[serde(default)]
     pub allow_credentials: Vec<CredentialDescriptor>,
+    #[serde(default)]
+    pub user_verification: Option<String>,
 }
 
 pub fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, AppError> {

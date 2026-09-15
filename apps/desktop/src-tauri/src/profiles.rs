@@ -181,8 +181,13 @@ impl Profiles {
         let Ok(protected) = std::fs::read(&path) else {
             return Ok(None);
         };
-        let bytes = dpapi::unprotect(&protected)?;
-        serde_json::from_slice(&bytes).map(Some).map_err(|e| io_err("account session is corrupted", e))
+        let (bytes, legacy) = dpapi::unprotect(&protected)?;
+        let record: AccountRecord = serde_json::from_slice(&bytes).map_err(|e| io_err("account session is corrupted", e))?;
+        if legacy {
+            // Written before app-specific DPAPI entropy existed: upgrade in place.
+            self.save_account(id, &record)?;
+        }
+        Ok(Some(record))
     }
 
     /// The Firebase refresh token grants access to this account's ciphertext;
