@@ -1,178 +1,162 @@
-//! Tauri commands: the entire surface the React frontend talks to. Kept as
-//! thin glue over `passaway-core` — crypto/vault logic lives there, this
-//! file only does (de)serialization, session-state bookkeeping and mapping
-//! core errors to strings (Tauri's IPC error channel).
+//! Tauri commands: the entire surface the React frontend talks to. Thin glue
+//! over `passaway_core::app::Vault` — vault logic lives in the core; this file
+//! only does session bookkeeping, OS integration and error mapping to strings
+//! (Tauri's IPC error channel).
+//!
+//! Anything slow (Argon2id, network) is an `async` command running on a
+//! blocking worker: synchronous Tauri commands execute on the UI thread.
 
-use serde::{Deserialize, Serialize};
-use tauri::State;
-use uuid::Uuid;
+use std::fmt::Display;
 
-use passaway_core::crypto::keys::DeviceKeyMaterial;
-use passaway_core::crypto::{self, envelope, DevicePlatform, KdfParams, KdfProfile, VaultKey, WrapMethod};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use zeroize::Zeroize;
+
+use passaway_core::app::{AppError, ImportSummary, ItemDetail, ItemInput, ItemSummary, Vault};
+use passaway_core::crypto::{envelope, DeviceKeyMaterial, DevicePlatform, KdfProfile, WrapMethod};
 use passaway_core::generator::{self, PasswordPolicy};
-use passaway_core::recovery;
-use passaway_core::vault::{self, LocalStore, VaultItem, VaultMeta, VaultRecord};
+use passaway_core::sync::FirebaseConfig;
+use passaway_core::totp::TotpCode;
+use passaway_core::vault::{ItemStore, LocalStore, VaultItem, VaultMeta};
 
+use crate::profiles::{ProfileInfo, LOCAL_PROFILE};
 use crate::state::{AppState, Session};
+use crate::sync_service::{self, ConnectResult, SyncStatus};
 use crate::{autotype, clipboard, dpapi};
 
-type CmdResult<T> = Result<T, String>;
+pub type CmdResult<T> = Result<T, String>;
 
-#[derive(Serialize)]
-pub struct ItemSummary {
-    pub id: String,
-    pub kind: String,
-    pub title: String,
-    pub subtitle: String,
+const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
+const QUICK_UNLOCK_SHARED: &str = "Quick unlock is turned off because more than one vault profile lives in this Windows account: \
+     Windows (DPAPI) can't keep them apart. Use a separate Windows account per person to enable it.";
+
+fn err(e: impl Display) -> String {
+    e.to_string()
 }
 
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ItemDetail {
-    Login {
-        title: String,
-        username: String,
-        password: String,
-        url: Option<String>,
-        notes: Option<String>,
-    },
-    Note {
-        title: String,
-        content: String,
-    },
-    Card {
-        title: String,
-        cardholder_name: String,
-        number: String,
-        expiry: String,
-        cvv: String,
-        notes: Option<String>,
-    },
-    Passkey {
-        rp_id: String,
-        username: Option<String>,
-    },
+async fn blocking<T, F>(app: &AppHandle, f: F) -> CmdResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> CmdResult<T> + Send + 'static,
+{
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>()))
+        .await
+        .map_err(err)?
 }
 
-fn item_summary(record: &VaultRecord) -> Option<ItemSummary> {
-    let id = record.id.to_string();
-    match record.item.as_ref()? {
-        VaultItem::Login { title, username, .. } => Some(ItemSummary {
-            id,
-            kind: "login".into(),
-            title: title.clone(),
-            subtitle: username.clone(),
-        }),
-        VaultItem::Note { title, .. } => Some(ItemSummary {
-            id,
-            kind: "note".into(),
-            title: title.clone(),
-            subtitle: String::new(),
-        }),
-        VaultItem::Card { title, number, .. } => {
-            let last4: String = number.chars().rev().take(4).collect::<String>().chars().rev().collect();
-            Some(ItemSummary {
-                id,
-                kind: "card".into(),
-                title: title.clone(),
-                subtitle: format!("•••• {last4}"),
-            })
-        }
-        VaultItem::Passkey { rp_id, username, .. } => Some(ItemSummary {
-            id,
-            kind: "passkey".into(),
-            title: rp_id.clone(),
-            subtitle: username.clone().unwrap_or_default(),
-        }),
-    }
+/// Runs `f` against the unlocked vault without counting as user activity
+/// (background refreshes and the TOTP countdown must not postpone auto-lock).
+fn peek_vault<T>(state: &AppState, f: impl FnOnce(&Vault<LocalStore>) -> Result<T, AppError>) -> CmdResult<T> {
+    let guard = state.session.lock().unwrap();
+    let session = guard.as_ref().ok_or("vault is locked")?;
+    f(&session.vault).map_err(err)
 }
 
-fn item_detail(item: VaultItem) -> ItemDetail {
-    match item {
-        VaultItem::Login { title, username, password, url, notes, .. } => ItemDetail::Login { title, username, password, url, notes },
-        VaultItem::Note { title, content } => ItemDetail::Note { title, content },
-        VaultItem::Card { title, cardholder_name, number, expiry, cvv, notes } => {
-            ItemDetail::Card { title, cardholder_name, number, expiry, cvv, notes }
-        }
-        VaultItem::Passkey { rp_id, username, .. } => ItemDetail::Passkey { rp_id, username },
-    }
+fn with_vault<T>(state: &AppState, f: impl FnOnce(&Vault<LocalStore>) -> Result<T, AppError>) -> CmdResult<T> {
+    state.touch_activity();
+    peek_vault(state, f)
 }
 
-fn save_meta(state: &AppState, meta: &VaultMeta) -> CmdResult<()> {
-    let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
-    std::fs::write(state.meta_path(), bytes).map_err(|e| e.to_string())
+fn change_vault<T>(state: &AppState, f: impl FnOnce(&Vault<LocalStore>) -> Result<T, AppError>) -> CmdResult<T> {
+    let result = with_vault(state, f)?;
+    state.sync.request();
+    Ok(result)
 }
 
-fn load_meta(state: &AppState) -> CmdResult<VaultMeta> {
-    let bytes = std::fs::read(state.meta_path()).map_err(|_| "no vault found".to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+fn open_store(state: &AppState, profile: &str) -> CmdResult<LocalStore> {
+    LocalStore::open(&state.profiles.items_db_path(profile)?).map_err(err)
 }
 
-fn find_record(session: &Session, id: &str) -> CmdResult<VaultRecord> {
-    let uuid = Uuid::parse_str(id).map_err(|_| "invalid item id".to_string())?;
-    let sealed = session.store.get(uuid).map_err(|e| e.to_string())?.ok_or("item not found")?;
-    vault::unseal_item(&session.vault_key, &sealed).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn vault_exists(state: State<AppState>) -> bool {
-    state.meta_path().exists()
-}
-
-#[tauri::command]
-pub fn is_unlocked(state: State<AppState>) -> bool {
-    state.is_unlocked()
-}
-
-#[tauri::command]
-pub fn init_vault(password: String, state: State<AppState>) -> CmdResult<String> {
-    if state.meta_path().exists() {
-        return Err("a vault already exists".into());
-    }
-    if password.len() < 8 {
-        return Err("master password must be at least 8 characters".into());
-    }
-    std::fs::create_dir_all(&state.vault_dir).map_err(|e| e.to_string())?;
-
-    let kdf_params = KdfParams::generate(KdfProfile::Standard);
-    let master_key = crypto::kdf::derive_master_key(&password, &kdf_params).map_err(|e| e.to_string())?;
-    let vault_key = VaultKey::generate();
-    let wrapped_master = envelope::wrap_with_master_key(&master_key, &vault_key).map_err(|e| e.to_string())?;
-
-    let (recovery_kit, recovery_material) = recovery::generate_recovery_kit();
-    let wrapped_recovery = envelope::wrap_with_recovery_key(&recovery_material, &vault_key).map_err(|e| e.to_string())?;
-
-    let meta = VaultMeta::new(kdf_params, vec![wrapped_master, wrapped_recovery]);
-    save_meta(&state, &meta)?;
-
-    let store = LocalStore::open(&state.items_db_path()).map_err(|e| e.to_string())?;
+fn start_session(state: &AppState, profile: String, vault: Vault<LocalStore>) {
     *state.session.lock().unwrap() = Some(Session {
-        vault_key,
-        meta,
-        store,
+        profile,
+        vault,
         autotype_selection: None,
     });
     state.touch_activity();
+    state.sync.request_now();
+}
 
-    Ok(recovery_kit.mnemonic)
+// ---------------------------------------------------------------------------
+// App / profiles
+
+#[derive(Serialize)]
+pub struct AppStatus {
+    pub profiles: Vec<ProfileInfo>,
+    pub active_profile: String,
+    pub active_is_account: bool,
+    pub vault_exists: bool,
+    pub unlocked: bool,
+    pub local_vault_exists: bool,
+    pub sync_configured: bool,
+    pub emulator: bool,
+    pub quick_unlock_enabled: bool,
+    pub quick_unlock_isolated: bool,
+}
+
+fn quick_unlock_enabled(state: &AppState, profile: &str) -> bool {
+    state.profiles.quick_unlock_isolated() && state.profiles.device_key_path(profile).is_ok_and(|p| p.exists())
 }
 
 #[tauri::command]
-pub fn unlock(password: String, state: State<AppState>) -> CmdResult<()> {
-    let meta = load_meta(&state)?;
-    let wrapped = meta.find(WrapMethod::MasterPassword).ok_or("vault has no master-password unlock method")?;
-    let master_key = crypto::kdf::derive_master_key(&password, &meta.kdf_params).map_err(|e| e.to_string())?;
-    let vault_key = envelope::unwrap_with_master_key(&master_key, wrapped).map_err(|_| "wrong master password".to_string())?;
-    let store = LocalStore::open(&state.items_db_path()).map_err(|e| e.to_string())?;
+pub fn app_status(state: State<AppState>) -> AppStatus {
+    let active = state.active_profile();
+    let config = sync_service::load_config(&state);
+    AppStatus {
+        profiles: state.profiles.list(),
+        active_is_account: active != LOCAL_PROFILE,
+        vault_exists: state.profiles.vault_exists(&active),
+        unlocked: state.is_unlocked(),
+        local_vault_exists: state.profiles.vault_exists(LOCAL_PROFILE),
+        sync_configured: config.is_some(),
+        emulator: config.as_ref().is_some_and(|c| c.emulator_host.is_some()),
+        quick_unlock_enabled: quick_unlock_enabled(&state, &active),
+        quick_unlock_isolated: state.profiles.quick_unlock_isolated(),
+        active_profile: active,
+    }
+}
 
-    *state.session.lock().unwrap() = Some(Session {
-        vault_key,
-        meta,
-        store,
-        autotype_selection: None,
-    });
-    state.touch_activity();
-    Ok(())
+#[tauri::command]
+pub fn switch_profile(id: String, state: State<AppState>) -> CmdResult<()> {
+    if !state.profiles.list().iter().any(|p| p.id == id) {
+        return Err("unknown profile".into());
+    }
+    state.switch_profile(&id)
+}
+
+// ---------------------------------------------------------------------------
+// Vault lifecycle
+
+#[tauri::command]
+pub async fn init_vault(app: AppHandle, password: String) -> CmdResult<String> {
+    blocking(&app, move |state| {
+        let profile = state.active_profile();
+        if state.profiles.vault_exists(&profile) {
+            return Err("a vault already exists".into());
+        }
+        let (vault, words) = Vault::create(&password, KdfProfile::Standard, open_store(state, &profile)?).map_err(err)?;
+        state.profiles.save_meta(&profile, vault.meta())?;
+        start_session(state, profile, vault);
+        Ok(words)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
+    blocking(&app, move |state| {
+        let profile = state.active_profile();
+        let meta = state.profiles.load_meta(&profile)?;
+        let mut vault = Vault::unlock(meta, &password, open_store(state, &profile)?).map_err(err)?;
+        if vault.meta_mut().ensure_vault_id() {
+            state.profiles.save_meta(&profile, vault.meta())?;
+        }
+        start_session(state, profile, vault);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -181,137 +165,67 @@ pub fn lock(state: State<AppState>) {
 }
 
 #[tauri::command]
+pub async fn recover_with_kit(app: AppHandle, mnemonic: String, new_password: String) -> CmdResult<()> {
+    blocking(&app, move |state| {
+        let profile = state.active_profile();
+        let meta = state.profiles.load_meta(&profile)?;
+        let vault = Vault::recover(meta, mnemonic.trim(), &new_password, open_store(state, &profile)?).map_err(err)?;
+        state.profiles.save_meta(&profile, vault.meta())?;
+        start_session(state, profile, vault);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn change_master_password(app: AppHandle, current: String, new_password: String) -> CmdResult<()> {
+    blocking(&app, move |state| {
+        state.touch_activity();
+        let mut guard = state.session.lock().unwrap();
+        let session = guard.as_mut().ok_or("vault is locked")?;
+        session.vault.change_master_password(&current, &new_password).map_err(err)?;
+        state.profiles.save_meta(&session.profile, session.vault.meta())?;
+        drop(guard);
+        state.sync.request_now();
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Items
+
+#[tauri::command]
 pub fn list_items(state: State<AppState>) -> CmdResult<Vec<ItemSummary>> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let sealed_items = session.store.list_active().map_err(|e| e.to_string())?;
-    let mut summaries = Vec::new();
-    for sealed in sealed_items {
-        let record = vault::unseal_item(&session.vault_key, &sealed).map_err(|e| e.to_string())?;
-        if let Some(summary) = item_summary(&record) {
-            summaries.push(summary);
-        }
-    }
-    Ok(summaries)
+    peek_vault(&state, |v| v.list())
 }
 
 #[tauri::command]
 pub fn get_item(id: String, state: State<AppState>) -> CmdResult<ItemDetail> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let record = find_record(session, &id)?;
-    let item = record.item.ok_or("item not found")?;
-    Ok(item_detail(item))
-}
-
-#[derive(Deserialize)]
-pub struct LoginInput {
-    pub title: String,
-    pub username: String,
-    pub password: String,
-    pub url: Option<String>,
-    pub notes: Option<String>,
+    with_vault(&state, |v| v.get(&id))
 }
 
 #[tauri::command]
-pub fn add_login(input: LoginInput, state: State<AppState>) -> CmdResult<String> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let item = VaultItem::Login {
-        title: input.title,
-        username: input.username,
-        password: input.password,
-        url: input.url,
-        totp_secret: None,
-        notes: input.notes,
-    };
-    let record = VaultRecord::new(item);
-    let sealed = vault::seal_item(&session.vault_key, &record).map_err(|e| e.to_string())?;
-    session.store.upsert(&sealed).map_err(|e| e.to_string())?;
-    Ok(record.id.to_string())
+pub fn add_item(input: ItemInput, state: State<AppState>) -> CmdResult<String> {
+    change_vault(&state, |v| v.add(input))
 }
 
 #[tauri::command]
-pub fn update_login(id: String, input: LoginInput, state: State<AppState>) -> CmdResult<()> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let existing = find_record(session, &id)?;
-    let item = VaultItem::Login {
-        title: input.title,
-        username: input.username,
-        password: input.password,
-        url: input.url,
-        totp_secret: None,
-        notes: input.notes,
-    };
-    let updated = existing.updated(item);
-    let sealed = vault::seal_item(&session.vault_key, &updated).map_err(|e| e.to_string())?;
-    session.store.upsert(&sealed).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[derive(Deserialize)]
-pub struct NoteInput {
-    pub title: String,
-    pub content: String,
-}
-
-#[tauri::command]
-pub fn add_note(input: NoteInput, state: State<AppState>) -> CmdResult<String> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let record = VaultRecord::new(VaultItem::Note { title: input.title, content: input.content });
-    let sealed = vault::seal_item(&session.vault_key, &record).map_err(|e| e.to_string())?;
-    session.store.upsert(&sealed).map_err(|e| e.to_string())?;
-    Ok(record.id.to_string())
-}
-
-#[derive(Deserialize)]
-pub struct CardInput {
-    pub title: String,
-    pub cardholder_name: String,
-    pub number: String,
-    pub expiry: String,
-    pub cvv: String,
-    pub notes: Option<String>,
-}
-
-#[tauri::command]
-pub fn add_card(input: CardInput, state: State<AppState>) -> CmdResult<String> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let record = VaultRecord::new(VaultItem::Card {
-        title: input.title,
-        cardholder_name: input.cardholder_name,
-        number: input.number,
-        expiry: input.expiry,
-        cvv: input.cvv,
-        notes: input.notes,
-    });
-    let sealed = vault::seal_item(&session.vault_key, &record).map_err(|e| e.to_string())?;
-    session.store.upsert(&sealed).map_err(|e| e.to_string())?;
-    Ok(record.id.to_string())
+pub fn update_item(id: String, input: ItemInput, state: State<AppState>) -> CmdResult<()> {
+    change_vault(&state, |v| v.update(&id, input))
 }
 
 #[tauri::command]
 pub fn delete_item(id: String, state: State<AppState>) -> CmdResult<()> {
-    state.touch_activity();
-    let session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_ref().ok_or("vault is locked")?;
-    let record = find_record(session, &id)?;
-    let tombstone = record.tombstoned();
-    let sealed = vault::seal_item(&session.vault_key, &tombstone).map_err(|e| e.to_string())?;
-    session.store.upsert(&sealed).map_err(|e| e.to_string())?;
-    Ok(())
+    change_vault(&state, |v| v.delete(&id))
 }
 
-#[derive(Deserialize)]
+#[tauri::command]
+pub fn totp_code(id: String, state: State<AppState>) -> CmdResult<TotpCode> {
+    peek_vault(&state, |v| v.totp(&id, passaway_core::clock::now_unix() as u64))
+}
+
+#[derive(serde::Deserialize)]
 pub struct GeneratePasswordInput {
     pub length: usize,
     pub lowercase: bool,
@@ -321,24 +235,27 @@ pub struct GeneratePasswordInput {
 }
 
 #[tauri::command]
-pub fn generate_password_cmd(input: GeneratePasswordInput) -> String {
-    let policy = PasswordPolicy {
-        length: input.length,
+pub fn generate_password_cmd(input: GeneratePasswordInput) -> CmdResult<String> {
+    if input.length == 0 || !(input.lowercase || input.uppercase || input.digits || input.symbols) {
+        return Err("enable at least one character type".into());
+    }
+    Ok(generator::generate_password(&PasswordPolicy {
+        length: input.length.min(256),
         lowercase: input.lowercase,
         uppercase: input.uppercase,
         digits: input.digits,
         symbols: input.symbols,
-    };
-    generator::generate_password(&policy)
+    }))
 }
 
 #[tauri::command]
 pub fn generate_passphrase_cmd(word_count: usize) -> String {
-    generator::generate_passphrase(word_count, "-")
+    generator::generate_passphrase(word_count.clamp(3, 20), "-")
 }
 
 #[tauri::command]
-pub fn copy_to_clipboard(text: String) -> CmdResult<()> {
+pub fn copy_to_clipboard(text: String, state: State<AppState>) -> CmdResult<()> {
+    state.touch_activity();
     clipboard::copy_secret(&text)
 }
 
@@ -352,104 +269,79 @@ pub fn set_auto_lock_seconds(seconds: u64, state: State<AppState>) {
     state.set_auto_lock_seconds(seconds);
 }
 
+// ---------------------------------------------------------------------------
+// Windows quick unlock (DPAPI)
+
 #[tauri::command]
-pub fn recover_with_kit(mnemonic: String, new_password: String, state: State<AppState>) -> CmdResult<()> {
-    let mut meta = load_meta(&state)?;
-    let wrapped_recovery = meta
-        .find(WrapMethod::RecoveryKey)
-        .ok_or("this vault has no recovery-key unlock method")?
-        .clone();
-
-    let recovery_material = recovery::recover_key_material(&mnemonic).map_err(|_| "invalid recovery words".to_string())?;
-    let vault_key = envelope::unwrap_with_recovery_key(&recovery_material, &wrapped_recovery)
-        .map_err(|_| "recovery words did not unlock this vault".to_string())?;
-
-    if new_password.len() < 8 {
-        return Err("master password must be at least 8 characters".into());
+pub fn enable_quick_unlock(state: State<AppState>) -> CmdResult<()> {
+    if !state.profiles.quick_unlock_isolated() {
+        return Err(QUICK_UNLOCK_SHARED.into());
     }
-    let new_kdf_params = KdfParams::generate(KdfProfile::Standard);
-    let new_master_key = crypto::kdf::derive_master_key(&new_password, &new_kdf_params).map_err(|e| e.to_string())?;
-    let wrapped_master = envelope::wrap_with_master_key(&new_master_key, &vault_key).map_err(|e| e.to_string())?;
-
-    meta.kdf_params = new_kdf_params;
-    meta.upsert(wrapped_master);
-    save_meta(&state, &meta)?;
-
-    let store = LocalStore::open(&state.items_db_path()).map_err(|e| e.to_string())?;
-    *state.session.lock().unwrap() = Some(Session {
-        vault_key,
-        meta,
-        store,
-        autotype_selection: None,
-    });
-    state.touch_activity();
-    Ok(())
-}
-
-#[tauri::command]
-pub fn dpapi_quick_unlock_available(state: State<AppState>) -> bool {
-    state.device_key_path().exists()
-}
-
-#[tauri::command]
-pub fn enable_dpapi_quick_unlock(state: State<AppState>) -> CmdResult<()> {
-    let mut session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_mut().ok_or("vault must be unlocked with the master password first")?;
-
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("unlock the vault with the master password first")?;
     let device_key = DeviceKeyMaterial::generate();
-    let wrapped_device = envelope::wrap_with_device_key(&device_key, &session.vault_key, DevicePlatform::Windows).map_err(|e| e.to_string())?;
-
-    session.meta.upsert(wrapped_device);
-    save_meta(&state, &session.meta)?;
-
+    let wrapped = envelope::wrap_with_device_key(&device_key, session.vault.vault_key(), DevicePlatform::Windows).map_err(err)?;
     let protected = dpapi::protect(device_key.expose())?;
-    std::fs::write(state.device_key_path(), protected).map_err(|e| e.to_string())?;
-    Ok(())
+    std::fs::write(state.profiles.device_key_path(&session.profile)?, protected).map_err(err)?;
+    session.vault.meta_mut().upsert(wrapped);
+    state.profiles.save_meta(&session.profile, session.vault.meta())
 }
 
 #[tauri::command]
-pub fn disable_dpapi_quick_unlock(state: State<AppState>) -> CmdResult<()> {
-    if state.device_key_path().exists() {
-        std::fs::remove_file(state.device_key_path()).map_err(|e| e.to_string())?;
+pub fn disable_quick_unlock(state: State<AppState>) -> CmdResult<()> {
+    let profile = state.active_profile();
+    let _ = std::fs::remove_file(state.profiles.device_key_path(&profile)?);
+    let strip = |meta: &mut VaultMeta| meta.wrapped_keys.retain(|w| w.method != WrapMethod::DeviceKeystore(DevicePlatform::Windows));
+    let mut guard = state.session.lock().unwrap();
+    match guard.as_mut() {
+        Some(session) if session.profile == profile => {
+            strip(session.vault.meta_mut());
+            state.profiles.save_meta(&profile, session.vault.meta())
+        }
+        _ if state.profiles.vault_exists(&profile) => {
+            let mut meta = state.profiles.load_meta(&profile)?;
+            strip(&mut meta);
+            state.profiles.save_meta(&profile, &meta)
+        }
+        _ => Ok(()),
     }
-    let mut meta = load_meta(&state)?;
-    meta.wrapped_keys.retain(|w| w.method != WrapMethod::DeviceKeystore(DevicePlatform::Windows));
-    save_meta(&state, &meta)?;
-    Ok(())
 }
 
 #[tauri::command]
-pub fn quick_unlock_with_dpapi(state: State<AppState>) -> CmdResult<()> {
-    let meta = load_meta(&state)?;
-    let wrapped = meta
-        .find(WrapMethod::DeviceKeystore(DevicePlatform::Windows))
-        .ok_or("quick-unlock is not enabled for this vault")?;
-
-    let protected = std::fs::read(state.device_key_path()).map_err(|_| "no device key found; re-enable quick-unlock".to_string())?;
-    let raw = dpapi::unprotect(&protected)?;
-    let bytes: [u8; 32] = raw.try_into().map_err(|_| "corrupted device key".to_string())?;
-    let device_key = DeviceKeyMaterial::new(bytes);
-
-    let vault_key = envelope::unwrap_with_device_key(&device_key, wrapped).map_err(|_| "quick-unlock failed".to_string())?;
-    let store = LocalStore::open(&state.items_db_path()).map_err(|e| e.to_string())?;
-    *state.session.lock().unwrap() = Some(Session {
-        vault_key,
-        meta,
-        store,
-        autotype_selection: None,
-    });
-    state.touch_activity();
-    Ok(())
+pub async fn quick_unlock(app: AppHandle) -> CmdResult<()> {
+    blocking(&app, |state| {
+        if !state.profiles.quick_unlock_isolated() {
+            return Err(QUICK_UNLOCK_SHARED.into());
+        }
+        let profile = state.active_profile();
+        let meta = state.profiles.load_meta(&profile)?;
+        let wrapped = meta
+            .find(WrapMethod::DeviceKeystore(DevicePlatform::Windows))
+            .ok_or("quick unlock is not enabled for this vault")?
+            .clone();
+        let protected = std::fs::read(state.profiles.device_key_path(&profile)?).map_err(|_| "quick unlock is not enabled on this PC")?;
+        let mut raw = dpapi::unprotect(&protected)?;
+        let bytes: Result<[u8; 32], _> = raw.as_slice().try_into();
+        raw.zeroize();
+        let device_key = DeviceKeyMaterial::new(bytes.map_err(|_| "corrupted device key")?);
+        let vault_key = envelope::unwrap_with_device_key(&device_key, &wrapped).map_err(|_| "quick unlock failed; use the master password")?;
+        let store = open_store(state, &profile)?;
+        start_session(state, profile, Vault::unlock_with_key(meta, vault_key, store));
+        Ok(())
+    })
+    .await
 }
+
+// ---------------------------------------------------------------------------
+// Auto-type
 
 #[tauri::command]
 pub fn set_autotype_selection(id: String, state: State<AppState>) -> CmdResult<()> {
     state.touch_activity();
-    let mut session_guard = state.session.lock().unwrap();
-    let session = session_guard.as_mut().ok_or("vault is locked")?;
-    let record = find_record(session, &id)?;
-    match record.item {
-        Some(VaultItem::Login { username, password, .. }) => {
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("vault is locked")?;
+    match session.vault.item(&id).map_err(err)? {
+        VaultItem::Login { username, password, .. } => {
             session.autotype_selection = Some((username, password));
             Ok(())
         }
@@ -457,17 +349,147 @@ pub fn set_autotype_selection(id: String, state: State<AppState>) -> CmdResult<(
     }
 }
 
-#[tauri::command]
-pub fn trigger_autotype(state: State<AppState>) -> CmdResult<()> {
+pub fn trigger_autotype(state: &AppState) -> CmdResult<()> {
     state.touch_activity();
-    let selection = {
-        let session_guard = state.session.lock().unwrap();
-        let session = session_guard.as_ref().ok_or("vault is locked")?;
+    let (username, password) = {
+        let guard = state.session.lock().unwrap();
+        let session = guard.as_ref().ok_or("vault is locked")?;
         session
             .autotype_selection
             .clone()
             .ok_or("No item is armed. Open an item and click \"Set for auto-type\" first, then focus the target field and press the hotkey again.")?
     };
-    let (username, password) = selection;
-    autotype::autotype_credentials(&username, &password, false).map_err(|e| e.to_string())
+    autotype::autotype_credentials(&username, &password, false).map_err(err)
+}
+
+// ---------------------------------------------------------------------------
+// Import / export
+
+fn read_text_file(path: &str) -> CmdResult<String> {
+    let len = std::fs::metadata(path).map_err(err)?.len();
+    if len > MAX_IMPORT_BYTES {
+        return Err("file is too large to import".into());
+    }
+    String::from_utf8(std::fs::read(path).map_err(err)?).map_err(|_| "file is not UTF-8 text".into())
+}
+
+#[tauri::command]
+pub async fn import_file(app: AppHandle, path: String) -> CmdResult<ImportSummary> {
+    blocking(&app, move |state| {
+        let content = read_text_file(&path)?;
+        change_vault(state, |v| v.import(&content))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_encrypted_file(app: AppHandle, path: String, password: String) -> CmdResult<ImportSummary> {
+    blocking(&app, move |state| {
+        let content = read_text_file(&path)?;
+        change_vault(state, |v| v.import_encrypted(&content, &password))
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn export_encrypted_file(path: String, state: State<AppState>) -> CmdResult<()> {
+    let json = with_vault(&state, |v| v.export_encrypted())?;
+    std::fs::write(path, json).map_err(err)
+}
+
+// ---------------------------------------------------------------------------
+// Sync
+
+#[tauri::command]
+pub fn get_sync_config(state: State<AppState>) -> Option<FirebaseConfig> {
+    sync_service::load_config(&state)
+}
+
+#[tauri::command]
+pub fn set_sync_config(config_json: String, state: State<AppState>) -> CmdResult<FirebaseConfig> {
+    let config = sync_service::parse_config(&config_json)?;
+    sync_service::save_config(&state, &config)?;
+    state.sync.reset();
+    Ok(config)
+}
+
+#[tauri::command]
+pub fn clear_sync_config(state: State<AppState>) {
+    sync_service::clear_config(&state);
+    state.sync.reset();
+}
+
+#[tauri::command]
+pub fn sync_status(state: State<AppState>) -> SyncStatus {
+    state.sync.status()
+}
+
+#[tauri::command]
+pub fn sync_now(state: State<AppState>) {
+    state.sync.request_now();
+}
+
+#[tauri::command]
+pub fn dismiss_sync_notices(state: State<AppState>) {
+    state.sync.dismiss_conflicts();
+}
+
+#[tauri::command]
+pub async fn sign_in(app: AppHandle, emulator_email: Option<String>) -> CmdResult<ConnectResult> {
+    let opener = app.clone();
+    blocking(&app, move |state| {
+        let open = |url: &str| opener.opener().open_url(url, None::<&str>).map_err(err);
+        sync_service::sign_in(state, emulator_email, &open)
+    })
+    .await
+}
+
+/// Copies every item of this PC's local-only vault into the unlocked account
+/// vault (used when the account already had a vault of its own).
+#[tauri::command]
+pub async fn merge_local_vault(app: AppHandle, local_password: String) -> CmdResult<ImportSummary> {
+    blocking(&app, move |state| {
+        let meta = state.profiles.load_meta(LOCAL_PROFILE).map_err(|_| "there is no local vault on this PC")?;
+        let local = Vault::unlock(meta, &local_password, open_store(state, LOCAL_PROFILE)?).map_err(err)?;
+        let guard = state.session.lock().unwrap();
+        let session = guard.as_ref().ok_or("unlock the account vault first")?;
+        if session.profile == LOCAL_PROFILE {
+            return Err("switch to the account profile first".into());
+        }
+        let summary = local.copy_items_into(&session.vault).map_err(err)?;
+        drop(guard);
+        state.sync.request_now();
+        Ok(summary)
+    })
+    .await
+}
+
+/// Removes an account profile's local cache from this PC (the account's
+/// synced data is untouched). Refuses while there are unsynced changes
+/// unless `force` is set.
+#[tauri::command]
+pub fn sign_out(profile_id: String, force: bool, state: State<AppState>) -> CmdResult<()> {
+    if profile_id == LOCAL_PROFILE {
+        return Err("the local vault isn't signed in to an account".into());
+    }
+    if !force && state.profiles.vault_exists(&profile_id) {
+        let store = open_store(&state, &profile_id)?;
+        let unsynced = store.list_all_with_state().map_err(err)?.iter().filter(|i| i.sync.dirty).count();
+        if unsynced > 0 {
+            return Err(format!("{unsynced} change(s) on this PC haven't synced yet"));
+        }
+    }
+    let was_active = state.active_profile() == profile_id;
+    {
+        let _no_sync = state.sync.exclusive();
+        if was_active {
+            state.lock();
+        }
+        state.profiles.remove_account_profile(&profile_id)?;
+    }
+    if was_active {
+        let fallback = state.profiles.active();
+        state.switch_profile(&fallback)?;
+    }
+    Ok(())
 }

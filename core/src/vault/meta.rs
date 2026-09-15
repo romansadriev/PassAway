@@ -9,13 +9,33 @@ use crate::crypto::{KdfParams, WrapMethod, WrappedVaultKey};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultMeta {
+    /// Random, non-secret identity of this vault (the `VaultKey`), so sync
+    /// can tell "same vault on another device" from "a different vault
+    /// already in this account". `None` only for Phase 1 vaults until
+    /// [`VaultMeta::ensure_vault_id`] runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
     pub kdf_params: KdfParams,
     pub wrapped_keys: Vec<WrappedVaultKey>,
 }
 
 impl VaultMeta {
     pub fn new(kdf_params: KdfParams, wrapped_keys: Vec<WrappedVaultKey>) -> Self {
-        Self { kdf_params, wrapped_keys }
+        Self {
+            vault_id: Some(uuid::Uuid::new_v4().to_string()),
+            kdf_params,
+            wrapped_keys,
+        }
+    }
+
+    /// Assigns a vault id to a vault created before ids existed. Returns
+    /// `true` if one was assigned (the caller must persist the meta).
+    pub fn ensure_vault_id(&mut self) -> bool {
+        if self.vault_id.is_some() {
+            return false;
+        }
+        self.vault_id = Some(uuid::Uuid::new_v4().to_string());
+        true
     }
 
     pub fn find(&self, method: WrapMethod) -> Option<&WrappedVaultKey> {

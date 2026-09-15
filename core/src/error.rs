@@ -22,6 +22,9 @@ pub enum CryptoError {
 pub enum StoreError {
     #[error("local store crypto error: {0}")]
     Crypto(#[from] CryptoError),
+    #[cfg(feature = "sqlite")]
     #[error("local store database error: {0}")]
     Db(#[from] rusqlite::Error),
+    #[error("local store error: {0}")]
+    Backend(String),
 }

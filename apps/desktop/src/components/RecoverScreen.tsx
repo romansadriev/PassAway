@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api } from "../api";
+import { api, errorMessage } from "../api";
+import { PasswordField } from "./Common";
 
 export function RecoverScreen({ onRecovered, onCancel }: { onRecovered: () => void; onCancel: () => void }) {
   const [mnemonic, setMnemonic] = useState("");
@@ -15,16 +16,16 @@ export function RecoverScreen({ onRecovered, onCancel }: { onRecovered: () => vo
       setError("Passwords do not match.");
       return;
     }
-    if (password.length < 8) {
+    if ([...password].length < 8) {
       setError("Master password must be at least 8 characters.");
       return;
     }
     setBusy(true);
     try {
-      await api.recoverWithKit(mnemonic.trim(), password);
+      await api.recoverWithKit(mnemonic.trim().toLowerCase().split(/\s+/).join(" "), password);
       onRecovered();
     } catch (err) {
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -34,14 +35,17 @@ export function RecoverScreen({ onRecovered, onCancel }: { onRecovered: () => vo
     <div className="centered-screen">
       <form className="card wide" onSubmit={handleSubmit}>
         <h1>Recover your vault</h1>
-        <p className="muted">Enter your 12 recovery words, separated by spaces, then choose a new master password.</p>
+        <p className="muted">
+          Enter your 12 recovery words in order, then choose a new master password. If this vault syncs, the new password
+          takes effect on your other devices after their next sync.
+        </p>
         <label>
           Recovery words
-          <textarea rows={3} value={mnemonic} onChange={(e) => setMnemonic(e.target.value)} autoFocus />
+          <textarea rows={3} value={mnemonic} onChange={(e) => setMnemonic(e.target.value)} autoFocus spellCheck={false} />
         </label>
         <label>
           New master password
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <PasswordField value={password} onChange={setPassword} />
         </label>
         <label>
           Confirm new password

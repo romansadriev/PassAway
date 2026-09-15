@@ -45,6 +45,7 @@ impl KdfProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KdfParams {
     pub profile: KdfProfile,
+    #[serde(with = "crate::serde_b64")]
     pub salt: Vec<u8>,
 }
 

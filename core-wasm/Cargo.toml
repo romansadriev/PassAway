@@ -1,0 +1,20 @@
+[package]
+name = "passaway-core-wasm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "wasm-bindgen wrapper over passaway-core for the Chrome extension"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+passaway-core = { path = "../core", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"

@@ -33,8 +33,11 @@ pub enum VaultItem {
     /// is a PKCS#8-encoded ECDSA P-256 private key (see `core::passkey`).
     Passkey {
         rp_id: String,
+        #[serde(with = "crate::serde_b64")]
         user_handle: Vec<u8>,
+        #[serde(with = "crate::serde_b64")]
         credential_id: Vec<u8>,
+        #[serde(with = "crate::serde_b64")]
         private_key: Vec<u8>,
         username: Option<String>,
         created_at: i64,
@@ -96,13 +99,12 @@ pub struct SealedItem {
     pub revision: u64,
     pub deleted: bool,
     pub updated_at: i64,
+    #[serde(with = "crate::serde_b64")]
     pub nonce: Vec<u8>,
+    #[serde(with = "crate::serde_b64")]
     pub ciphertext: Vec<u8>,
 }
 
 fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    crate::clock::now_unix()
 }

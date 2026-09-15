@@ -3,51 +3,59 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use passaway_core::vault::{LocalStore, VaultMeta};
-use passaway_core::crypto::VaultKey;
+use passaway_core::app::Vault;
+use passaway_core::vault::LocalStore;
+
+use crate::profiles::Profiles;
+use crate::sync_service::SyncCoordinator;
 
 pub const DEFAULT_AUTO_LOCK_SECONDS: u64 = 5 * 60;
 
-/// Everything that only exists while the vault is unlocked. Dropping this
-/// (on lock, on auto-lock, on app exit) drops the `VaultKey`, which
-/// zeroizes it (see `core::crypto::keys`).
+/// Everything that only exists while a vault is unlocked. Dropping it (lock,
+/// auto-lock, profile switch, exit) drops the `VaultKey`, which zeroizes it.
 pub struct Session {
-    pub vault_key: VaultKey,
-    pub meta: VaultMeta,
-    pub store: LocalStore,
-    /// (username, password) most recently armed via `set_autotype_selection`,
-    /// consumed by the global-hotkey handler. Cleared on lock.
+    pub profile: String,
+    pub vault: Vault<LocalStore>,
+    /// (username, password) armed via `set_autotype_selection` for the
+    /// global hotkey. Cleared on lock.
     pub autotype_selection: Option<(String, String)>,
 }
 
 pub struct AppState {
-    pub vault_dir: PathBuf,
+    pub profiles: Profiles,
     pub session: Mutex<Option<Session>>,
+    pub sync: SyncCoordinator,
+    active_profile: Mutex<String>,
     last_activity: Mutex<Instant>,
     auto_lock_seconds: AtomicU64,
 }
 
 impl AppState {
-    pub fn new(vault_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let profiles = Profiles::new(data_dir);
+        let active = profiles.active();
         Self {
-            vault_dir,
+            profiles,
             session: Mutex::new(None),
+            sync: SyncCoordinator::default(),
+            active_profile: Mutex::new(active),
             last_activity: Mutex::new(Instant::now()),
             auto_lock_seconds: AtomicU64::new(DEFAULT_AUTO_LOCK_SECONDS),
         }
     }
 
-    pub fn meta_path(&self) -> PathBuf {
-        self.vault_dir.join("meta.json")
+    pub fn active_profile(&self) -> String {
+        self.active_profile.lock().unwrap().clone()
     }
 
-    pub fn items_db_path(&self) -> PathBuf {
-        self.vault_dir.join("items.db")
-    }
-
-    /// Windows-DPAPI-protected device key blob, used for quick-unlock.
-    pub fn device_key_path(&self) -> PathBuf {
-        self.vault_dir.join("device_key.dpapi")
+    /// Switching profiles always locks first: two profiles' keys never
+    /// coexist in memory (ТЗ.md section H).
+    pub fn switch_profile(&self, id: &str) -> Result<(), String> {
+        self.lock();
+        self.profiles.set_active(id)?;
+        *self.active_profile.lock().unwrap() = id.to_string();
+        self.sync.reset();
+        Ok(())
     }
 
     pub fn touch_activity(&self) {
@@ -59,17 +67,18 @@ impl AppState {
     }
 
     pub fn set_auto_lock_seconds(&self, seconds: u64) {
-        self.auto_lock_seconds.store(seconds, Ordering::Relaxed);
+        self.auto_lock_seconds.store(seconds.max(30), Ordering::Relaxed);
     }
 
     /// Locks the vault if unlocked and idle beyond the configured timeout.
-    /// Called periodically from a background thread.
-    pub fn lock_if_idle(&self) {
+    /// Returns whether it locked. Called periodically from a background thread.
+    pub fn lock_if_idle(&self) -> bool {
         let idle_for = self.last_activity.lock().unwrap().elapsed();
-        if idle_for >= Duration::from_secs(self.auto_lock_seconds()) {
-            let mut session = self.session.lock().unwrap();
-            *session = None;
+        if idle_for < Duration::from_secs(self.auto_lock_seconds()) {
+            return false;
         }
+        let mut session = self.session.lock().unwrap();
+        session.take().is_some()
     }
 
     pub fn lock(&self) {

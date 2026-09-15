@@ -1,0 +1,16 @@
+{
+  "name": "passaway-firestore",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-passaway \"npx vitest run\"",
+    "test:rules-only": "vitest run",
+    "deploy:rules": "firebase deploy --only firestore:rules"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
+    "firebase": "^12.19.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.0"
+  }
+}

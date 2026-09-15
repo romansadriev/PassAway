@@ -1,0 +1,76 @@
+rules_version = '2';
+
+// PassAway Firestore Security Rules (ТЗ.md section B).
+//
+// Default-deny: any path not matched below is refused. Clients only ever
+// write ciphertext; these rules are the entire server-side access control,
+// so every constraint the sync protocol relies on is enforced here:
+//
+// - a user can only touch documents under their own /users/{uid};
+// - items are append-only by revision: create at 1, update exactly +1,
+//   never delete (deletion is a sealed tombstone revision);
+// - the vault meta document can't be swapped for a different vault
+//   (vault_id is immutable);
+// - document shapes are validated, so a buggy client can't write junk
+//   other devices would choke on.
+//
+// Note: separate `match` blocks for the same path are OR-ed together by
+// Firestore, so ownership is checked inside every rule rather than in a
+// broad parent `match /users/{uid}/{document=**}` (which would silently
+// allow writes that bypass the revision checks).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function hasExactly(data, fields) {
+      return data.keys().hasAll(fields) && data.keys().hasOnly(fields);
+    }
+
+    function validItem(data) {
+      return hasExactly(data, ['revision', 'deleted', 'updated_at', 'nonce', 'ciphertext'])
+        && data.revision is int && data.revision >= 1
+        && data.deleted is bool
+        && data.updated_at is int
+        && data.nonce is bytes && data.nonce.size() == 24
+        // Smallest padding bucket (256) + Poly1305 tag (16); 1 MiB cap.
+        && data.ciphertext is bytes && data.ciphertext.size() >= 272 && data.ciphertext.size() <= 1048576;
+    }
+
+    function validMeta(data) {
+      return hasExactly(data, ['vault_id', 'revision', 'kdf_profile', 'kdf_salt', 'wrapped_keys'])
+        && data.vault_id is string && data.vault_id.size() >= 1 && data.vault_id.size() <= 64
+        && data.revision is int && data.revision >= 1
+        && data.kdf_profile in ['Standard', 'Weak']
+        && data.kdf_salt is bytes && data.kdf_salt.size() == 16
+        && data.wrapped_keys is list && data.wrapped_keys.size() >= 1 && data.wrapped_keys.size() <= 8;
+    }
+
+    match /users/{uid}/items/{itemId} {
+      allow get, list: if isOwner(uid);
+      allow create: if isOwner(uid)
+        && validItem(request.resource.data)
+        && request.resource.data.revision == 1;
+      allow update: if isOwner(uid)
+        && validItem(request.resource.data)
+        && request.resource.data.revision == resource.data.revision + 1;
+      allow delete: if false;
+    }
+
+    match /users/{uid}/vaultMeta/{docId} {
+      allow get, list: if isOwner(uid);
+      allow create: if isOwner(uid)
+        && docId == 'vault'
+        && validMeta(request.resource.data)
+        && request.resource.data.revision == 1;
+      allow update: if isOwner(uid)
+        && docId == 'vault'
+        && validMeta(request.resource.data)
+        && request.resource.data.revision == resource.data.revision + 1
+        && request.resource.data.vault_id == resource.data.vault_id;
+      allow delete: if false;
+    }
+  }
+}

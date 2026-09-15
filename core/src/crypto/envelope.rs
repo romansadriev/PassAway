@@ -37,7 +37,9 @@ pub enum WrapMethod {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WrappedVaultKey {
     pub method: WrapMethod,
+    #[serde(with = "crate::serde_b64")]
     pub nonce: Vec<u8>,
+    #[serde(with = "crate::serde_b64")]
     pub wrapped_bytes: Vec<u8>,
 }
 

@@ -2,17 +2,20 @@ mod autotype;
 mod clipboard;
 mod commands;
 mod dpapi;
+mod oauth;
+mod profiles;
 mod state;
+mod sync_service;
 
 use std::time::Duration;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
 use state::AppState;
 
-const AUTO_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const BACKGROUND_TICK: Duration = Duration::from_secs(1);
 
 /// Ctrl+Alt+\ — chosen to avoid colliding with common browser/OS shortcuts.
 fn autotype_shortcut() -> Shortcut {
@@ -24,6 +27,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app_handle, _shortcut, event| {
@@ -35,7 +39,7 @@ pub fn run() {
                             // here are otherwise invisible — surface them as a toast
                             // instead of only logging to a console nobody sees.
                             let state = app_handle.state::<AppState>();
-                            if let Err(e) = commands::trigger_autotype(state) {
+                            if let Err(e) = commands::trigger_autotype(&state) {
                                 let _ = app_handle.notification().builder().title("Auto-type failed").body(e).show();
                             }
                         });
@@ -44,48 +48,76 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let vault_dir = app.path().app_data_dir().expect("app data dir must be resolvable").join("vault");
-            println!("vault directory: {}", vault_dir.display());
-            app.manage(AppState::new(vault_dir));
+            let data_dir = app.path().app_data_dir().expect("app data dir must be resolvable");
+            app.manage(AppState::new(data_dir));
 
             // Best-effort: an unavailable/duplicate hotkey shouldn't crash the app.
             if let Err(e) = app.global_shortcut().register(autotype_shortcut()) {
                 eprintln!("failed to register auto-type hotkey (Ctrl+Alt+\\): {e}");
             }
 
-            let app_handle = app.handle().clone();
+            // Auto-lock watchdog.
+            let handle = app.handle().clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(AUTO_LOCK_POLL_INTERVAL);
-                app_handle.state::<AppState>().lock_if_idle();
+                std::thread::sleep(BACKGROUND_TICK);
+                if handle.state::<AppState>().lock_if_idle() {
+                    let _ = handle.emit("vault-locked", ());
+                }
+            });
+
+            // Sync scheduler: shortly after local changes, and every few
+            // minutes while an account vault is unlocked.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(BACKGROUND_TICK);
+                let state = handle.state::<AppState>();
+                if !state.is_unlocked() || state.active_profile() == profiles::LOCAL_PROFILE || !state.sync.is_due() {
+                    continue;
+                }
+                let _ = handle.emit("sync-status", ());
+                if let Ok(true) = sync_service::run_sync(&state) {
+                    let _ = handle.emit("vault-changed", ());
+                }
+                let _ = handle.emit("sync-status", ());
             });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::vault_exists,
-            commands::is_unlocked,
+            commands::app_status,
+            commands::switch_profile,
             commands::init_vault,
             commands::unlock,
             commands::lock,
+            commands::recover_with_kit,
+            commands::change_master_password,
             commands::list_items,
             commands::get_item,
-            commands::add_login,
-            commands::update_login,
-            commands::add_note,
-            commands::add_card,
+            commands::add_item,
+            commands::update_item,
             commands::delete_item,
+            commands::totp_code,
             commands::generate_password_cmd,
             commands::generate_passphrase_cmd,
             commands::copy_to_clipboard,
             commands::get_auto_lock_seconds,
             commands::set_auto_lock_seconds,
-            commands::recover_with_kit,
-            commands::dpapi_quick_unlock_available,
-            commands::enable_dpapi_quick_unlock,
-            commands::disable_dpapi_quick_unlock,
-            commands::quick_unlock_with_dpapi,
+            commands::enable_quick_unlock,
+            commands::disable_quick_unlock,
+            commands::quick_unlock,
             commands::set_autotype_selection,
-            commands::trigger_autotype,
+            commands::import_file,
+            commands::import_encrypted_file,
+            commands::export_encrypted_file,
+            commands::get_sync_config,
+            commands::set_sync_config,
+            commands::clear_sync_config,
+            commands::sync_status,
+            commands::sync_now,
+            commands::dismiss_sync_notices,
+            commands::sign_in,
+            commands::merge_local_vault,
+            commands::sign_out,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

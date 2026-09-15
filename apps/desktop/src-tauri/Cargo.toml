@@ -27,3 +27,9 @@ tauri-plugin-global-shortcut = "2.3.2"
 windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
 tauri-plugin-notification = "2.4.0"
+pollster = "1.0.1"
+sha2 = "0.10"
+base64 = "0.23"
+url = "2.5.8"
+zeroize = "1.9.0"
+tauri-plugin-dialog = "2"

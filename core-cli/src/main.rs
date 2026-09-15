@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use passaway_core::crypto::{self, envelope, KdfParams, KdfProfile, VaultKey, WrapMethod};
 use passaway_core::generator::{self, PasswordPolicy};
 use passaway_core::recovery;
-use passaway_core::vault::{self, LocalStore, VaultItem, VaultMeta, VaultRecord};
+use passaway_core::vault::{self, ItemStore, LocalStore, VaultItem, VaultMeta, VaultRecord};
 
 #[derive(Parser)]
 #[command(name = "passaway", about = "Personal password manager — core-cli", version)]
@@ -206,7 +206,7 @@ fn cmd_add(vault_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     };
     let record = VaultRecord::new(item);
     let sealed = vault::seal_item(&vault_key, &record)?;
-    store.upsert(&sealed)?;
+    store.save_local(&sealed)?;
 
     println!("Saved item {}", record.id);
     Ok(())
@@ -270,7 +270,7 @@ fn cmd_delete(vault_dir: &Path, id_prefix: &str) -> Result<(), Box<dyn std::erro
     let record = vault::unseal_item(&vault_key, &sealed)?;
     let tombstone = record.tombstoned();
     let sealed_tombstone = vault::seal_item(&vault_key, &tombstone)?;
-    store.upsert(&sealed_tombstone)?;
+    store.save_local(&sealed_tombstone)?;
     println!("Deleted {}", record.id);
     Ok(())
 }
