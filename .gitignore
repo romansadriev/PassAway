@@ -25,3 +25,4 @@ Cargo.lock.bak
 /e2e/artifacts
 /apps/android/keystore.properties
 *.jks
+/apps/android/.kotlin/
