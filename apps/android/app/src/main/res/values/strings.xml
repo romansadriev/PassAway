@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PassAway</string>
+    <string name="autofill_locked">PassAway is locked — tap to unlock</string>
+    <string name="autofill_open">Open PassAway</string>
+    <string name="biometric_title">Unlock PassAway</string>
+    <string name="biometric_subtitle">Use your fingerprint or face</string>
+    <string name="biometric_use_password">Use master password</string>
+</resources>
