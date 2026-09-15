@@ -2,9 +2,10 @@
 
 ## Установка готового APK
 
-APK после сборки: `apps/android/app/build/outputs/apk/debug/app-debug.apk`.
+APK после сборки: `apps/android/app/build/outputs/apk/release/app-release.apk`.
 
-1. Скопируйте APK на телефон (или `adb install -r app-debug.apk`).
+1. Скопируйте APK на телефон (или `adb install -r app-release.apk`). Если
+   раньше стояла debug-сборка, сначала удалите её (другой ключ подписи).
 2. Разрешите установку из этого источника, установите.
 3. Откройте PassAway → создайте хранилище или войдите в аккаунт синхронизации.
 4. **Настройки → Use PassAway for autofill** → выберите PassAway.
@@ -36,7 +37,7 @@ targets `aarch64-linux-android` и `x86_64-linux-android`, `cargo install cargo-
 
 ```powershell
 cd apps/android
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
 Gradle сам собирает ядро (`cargo ndk`) и генерирует Kotlin-обёртки (UniFFI).
@@ -49,12 +50,20 @@ Gradle сам собирает ядро (`cargo ndk`) и генерирует Ko
 
 ## Релизная подпись
 
-Сейчас release-сборка подписывается debug-ключом (личное приложение). Для
-собственного ключа:
+Release-сборка подписывается собственным ключом:
 
-```powershell
-keytool -genkeypair -v -keystore passaway-release.jks -keyalg RSA -keysize 4096 -validity 10000 -alias passaway
-```
+- ключ: `%USERPROFILE%\.passaway\android-release.jks`;
+- пароли и alias: `apps/android/keystore.properties` (в `.gitignore`).
 
-Добавьте в `app/build.gradle.kts` блок `signingConfigs { create("release") { … } }`
-и укажите его в `buildTypes.release`. Храните `.jks` вне репозитория.
+Без этого файла `assembleRelease` не соберётся (отката на debug-ключ нет).
+Храните резервные копии обоих файлов вместе. Ключ нужен:
+
+- для обновлений: Android ставит новую версию только поверх подписанной тем
+  же ключом;
+- для входа через Google: SHA-1 этого ключа указывается в OAuth-клиенте
+  Android (docs/SYNC-SETUP.md, шаг 4). Текущий SHA-1:
+  `28:0B:8D:00:81:31:1E:86:39:5A:CA:D4:99:8E:3E:66:99:58:21:39`.
+
+Если ключ потерян: создайте новый, пропишите его в `keystore.properties`,
+замените SHA-1 в OAuth-клиенте и переустановите приложение (данные вернутся
+синхронизацией).

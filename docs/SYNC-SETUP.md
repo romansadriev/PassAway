@@ -53,8 +53,9 @@ firebase deploy --only firestore:rules --project <ваш-project-id>
    добавьте свой e-mail в **Test users** (публиковать приложение не нужно).
 4. Android: для входа через Google на телефоне Credential Manager использует тот
    же Web client. Дополнительно создайте **OAuth client ID → Android** с именем
-   пакета `com.passaway.android` и SHA-1 ключа подписи
-   (`apps/android/gradlew.bat signingReport`).
+   пакета `com.passaway.android` и SHA-1 release-ключа подписи
+   `28:0B:8D:00:81:31:1E:86:39:5A:CA:D4:99:8E:3E:66:99:58:21:39`
+   (проверить: `apps/android/gradlew.bat signingReport`, вариант `release`).
 
 ## 5. Конфигурация PassAway
 
