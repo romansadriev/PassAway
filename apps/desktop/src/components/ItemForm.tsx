@@ -91,7 +91,7 @@ export function ItemForm({
             <label>
               Password
               <div className="input-with-buttons">
-                <PasswordField value={password} onChange={setPassword} />
+                <PasswordField value={password} onChange={setPassword} ariaLabel="Password" />
                 <button type="button" className="secondary" onClick={() => setShowGenerator(true)}>
                   Generate
                 </button>

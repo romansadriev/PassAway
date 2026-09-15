@@ -168,6 +168,17 @@ pub fn create_credential(
     client_data_hash: &[u8; 32],
 ) -> Result<NewCredential, PasskeyError> {
     validate_rp_id(origin, rp_id)?;
+    create_credential_unchecked(rp_id, pub_key_cred_params_algs, client_data_hash)
+}
+
+/// Registration for a caller whose right to `rp_id` was already verified by
+/// other means (an Android app proven by Digital Asset Links, see
+/// [`android`]). Never call this with an unverified caller.
+pub(crate) fn create_credential_unchecked(
+    rp_id: &str,
+    pub_key_cred_params_algs: &[i64],
+    client_data_hash: &[u8; 32],
+) -> Result<NewCredential, PasskeyError> {
     if !pub_key_cred_params_algs.is_empty() && !pub_key_cred_params_algs.contains(&COSE_ALG_ES256) {
         return Err(PasskeyError::UnsupportedAlgorithm);
     }
@@ -226,6 +237,16 @@ pub fn get_assertion(
     client_data_hash: &[u8; 32],
 ) -> Result<Assertion, PasskeyError> {
     validate_rp_id(origin, rp_id)?;
+    get_assertion_unchecked(rp_id, stored_rp_id, private_key_pkcs8, client_data_hash)
+}
+
+/// Assertion for an already-verified caller (see [`create_credential_unchecked`]).
+pub(crate) fn get_assertion_unchecked(
+    rp_id: &str,
+    stored_rp_id: &str,
+    private_key_pkcs8: &[u8],
+    client_data_hash: &[u8; 32],
+) -> Result<Assertion, PasskeyError> {
     if !rp_id.eq_ignore_ascii_case(stored_rp_id) {
         return Err(PasskeyError::RpIdMismatch);
     }
@@ -283,6 +304,118 @@ fn cose_ec2_key(x: &[u8], y: &[u8]) -> Vec<u8> {
     cbor::int(&mut out, -3); // y
     cbor::bytes(&mut out, y);
     out
+}
+
+/// Native Android apps as WebAuthn callers (Credential Manager provider).
+///
+/// A browser passes the web origin it verified; a native app has no web
+/// origin, and Android does *not* check on the provider's behalf that the
+/// app may act for `rp_id`. The standard proof is Digital Asset Links: the
+/// site publishes `https://<rp_id>/.well-known/assetlinks.json` naming the
+/// app's package and signing-certificate SHA-256 fingerprint with the
+/// `delegate_permission/common.get_login_creds` relation. Without that proof
+/// any installed app could request any site's passkey.
+pub mod android {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use serde_json::Value;
+
+    use super::PasskeyError;
+    use crate::autofill::registrable_domain;
+
+    const RELATION: &str = "delegate_permission/common.get_login_creds";
+
+    /// The origin Android uses in `clientDataJSON` for native apps.
+    pub fn apk_key_hash_origin(cert_sha256: &[u8]) -> String {
+        format!("android:apk-key-hash:{}", URL_SAFE_NO_PAD.encode(cert_sha256))
+    }
+
+    /// `AB:CD:…` — the fingerprint format used in assetlinks.json.
+    pub fn fingerprint(cert_sha256: &[u8]) -> String {
+        cert_sha256.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+    }
+
+    /// Whether the statement list grants `package`, signed with the
+    /// certificate whose SHA-256 is `cert_sha256`, login credentials for the site.
+    pub fn asset_links_allow(asset_links_json: &str, package: &str, cert_sha256: &[u8]) -> bool {
+        if cert_sha256.len() != 32 || package.is_empty() {
+            return false;
+        }
+        let expected = fingerprint(cert_sha256);
+        let Ok(Value::Array(statements)) = serde_json::from_str::<Value>(asset_links_json) else {
+            return false;
+        };
+        statements.iter().any(|statement| {
+            let grants_login = statement["relation"]
+                .as_array()
+                .is_some_and(|relations| relations.iter().any(|r| r.as_str() == Some(RELATION)));
+            let target = &statement["target"];
+            grants_login
+                && target["namespace"].as_str() == Some("android_app")
+                && target["package_name"].as_str() == Some(package)
+                && target["sha256_cert_fingerprints"]
+                    .as_array()
+                    .is_some_and(|fps| fps.iter().filter_map(Value::as_str).any(|fp| fp.eq_ignore_ascii_case(&expected)))
+        })
+    }
+
+    /// An app-requested rp_id must be a real, registrable site (no public
+    /// suffixes, IPs or single labels) — the asset links fetched from it are
+    /// what authorizes the app.
+    pub fn validate_app_rp_id(rp_id: &str) -> Result<(), PasskeyError> {
+        let rp_id = rp_id.to_ascii_lowercase();
+        match registrable_domain(&rp_id) {
+            Some(site) if rp_id == site || rp_id.ends_with(&format!(".{site}")) => Ok(()),
+            _ => Err(PasskeyError::RpIdMismatch),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const CERT: [u8; 32] = [0xAB; 32];
+
+        fn links(package: &str, fingerprint: &str, relation: &str) -> String {
+            format!(
+                r#"[{{"relation":["{relation}"],"target":{{"namespace":"android_app","package_name":"{package}","sha256_cert_fingerprints":["{fingerprint}"]}}}}]"#
+            )
+        }
+
+        #[test]
+        fn accepts_matching_statement() {
+            let fp = fingerprint(&CERT);
+            assert!(fp.starts_with("AB:AB:") && fp.len() == 95);
+            assert!(asset_links_allow(&links("com.bank.app", &fp, RELATION), "com.bank.app", &CERT));
+            assert!(asset_links_allow(&links("com.bank.app", &fp.to_lowercase(), RELATION), "com.bank.app", &CERT));
+        }
+
+        #[test]
+        fn rejects_other_apps_certs_relations_and_garbage() {
+            let fp = fingerprint(&CERT);
+            assert!(!asset_links_allow(&links("com.bank.app", &fp, RELATION), "com.evil.app", &CERT));
+            assert!(!asset_links_allow(&links("com.bank.app", &fp, RELATION), "com.bank.app", &[0xCD; 32]));
+            assert!(!asset_links_allow(&links("com.bank.app", &fp, "delegate_permission/common.handle_all_urls"), "com.bank.app", &CERT));
+            assert!(!asset_links_allow("{}", "com.bank.app", &CERT));
+            assert!(!asset_links_allow("not json", "com.bank.app", &CERT));
+            let web_target = format!(r#"[{{"relation":["{RELATION}"],"target":{{"namespace":"web","site":"https://bank.com"}}}}]"#);
+            assert!(!asset_links_allow(&web_target, "com.bank.app", &CERT));
+        }
+
+        #[test]
+        fn app_rp_ids_must_be_registrable() {
+            assert!(validate_app_rp_id("bank.com").is_ok());
+            assert!(validate_app_rp_id("login.bank.com").is_ok());
+            for bad in ["com", "github.io", "localhost", "10.0.0.1", ""] {
+                assert!(validate_app_rp_id(bad).is_err(), "{bad}");
+            }
+        }
+
+        #[test]
+        fn apk_key_hash_origin_format() {
+            assert_eq!(apk_key_hash_origin(&[0u8; 32]), "android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        }
+    }
 }
 
 /// The handful of CBOR (RFC 8949) encodings WebAuthn needs — not worth a

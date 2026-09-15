@@ -85,6 +85,51 @@ pub struct SyncOutcome {
     pub password_changed_elsewhere: bool,
 }
 
+/// Who is asking for a passkey operation.
+pub enum Caller<'a> {
+    /// A web page; `origin` as reported by the browser (never by the page).
+    Web { origin: &'a str },
+    /// A native Android app, identified by the platform, plus the Digital
+    /// Asset Links document fetched from `https://<rp_id>/.well-known/assetlinks.json`.
+    AndroidApp {
+        package: &'a str,
+        cert_sha256: &'a [u8],
+        asset_links_json: &'a str,
+    },
+}
+
+impl Caller<'_> {
+    /// The effective rp_id for this request, after verifying the caller may use it.
+    fn resolve_rp_id(&self, requested: Option<&str>) -> Result<String, AppError> {
+        let requested = requested.filter(|id| !id.is_empty()).map(str::to_ascii_lowercase);
+        match self {
+            Caller::Web { origin } => {
+                let rp_id = match requested {
+                    Some(id) => id,
+                    None => webauthn::origin_host(origin)?,
+                };
+                passkey::validate_rp_id(origin, &rp_id)?;
+                Ok(rp_id)
+            }
+            Caller::AndroidApp { package, cert_sha256, asset_links_json } => {
+                let rp_id = requested.ok_or_else(|| AppError::Invalid("apps must specify an rpId".into()))?;
+                passkey::android::validate_app_rp_id(&rp_id)?;
+                if !passkey::android::asset_links_allow(asset_links_json, package, cert_sha256) {
+                    return Err(AppError::Passkey(PasskeyError::RpIdMismatch));
+                }
+                Ok(rp_id)
+            }
+        }
+    }
+
+    fn client_data_origin(&self) -> String {
+        match self {
+            Caller::Web { origin } => origin.to_string(),
+            Caller::AndroidApp { cert_sha256, .. } => passkey::android::apk_key_hash_origin(cert_sha256),
+        }
+    }
+}
+
 /// An unlocked vault. Dropping it drops (and zeroizes) the `VaultKey`.
 pub struct Vault<S: ItemStore> {
     vault_key: VaultKey,
@@ -340,6 +385,22 @@ impl<S: ItemStore> Vault<S> {
         }
     }
 
+    /// `navigator.credentials.create()` from a web origin. `client_data_hash`
+    /// is supplied by Android privileged callers (browsers); otherwise
+    /// `clientDataJSON` is built here from `origin`. Returns
+    /// `RegistrationResponseJSON`.
+    pub fn passkey_register(&self, options_json: &str, origin: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+        self.passkey_register_as(options_json, &Caller::Web { origin }, client_data_hash)
+    }
+
+    pub fn passkey_candidates(&self, options_json: &str, origin: &str) -> Result<Vec<PasskeyCandidate>, AppError> {
+        self.passkey_candidates_as(options_json, &Caller::Web { origin })
+    }
+
+    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+        self.passkey_assert_as(options_json, &Caller::Web { origin }, item_id, client_data_hash)
+    }
+
     fn passkeys(&self) -> Result<Vec<(VaultRecord, String, Vec<u8>)>, AppError> {
         Ok(self
             .active_records()?
@@ -354,16 +415,9 @@ impl<S: ItemStore> Vault<S> {
             .collect())
     }
 
-    /// `navigator.credentials.create()`. `client_data_hash` is supplied by
-    /// Android privileged callers (browsers); otherwise `clientDataJSON` is
-    /// built here from `origin`. Returns `RegistrationResponseJSON`.
-    pub fn passkey_register(&self, options_json: &str, origin: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+    pub fn passkey_register_as(&self, options_json: &str, caller: &Caller, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
         let options: webauthn::CreationOptions = webauthn::parse(options_json)?;
-        let rp_id = match options.rp.id.as_deref() {
-            Some(id) if !id.is_empty() => id.to_ascii_lowercase(),
-            _ => webauthn::origin_host(origin)?,
-        };
-        passkey::validate_rp_id(origin, &rp_id)?;
+        let rp_id = caller.resolve_rp_id(options.rp.id.as_deref())?;
 
         let excluded: Vec<Vec<u8>> = options
             .exclude_credentials
@@ -376,11 +430,11 @@ impl<S: ItemStore> Vault<S> {
 
         let client_data_json = match client_data_hash {
             Some(_) => None,
-            None => Some(passkey::client_data_json(Ceremony::Create, &options.challenge, origin, false)?),
+            None => Some(passkey::client_data_json(Ceremony::Create, &options.challenge, &caller.client_data_origin(), false)?),
         };
         let hash = client_data_hash.unwrap_or_else(|| passkey::sha256(client_data_json.as_deref().unwrap_or("").as_bytes()));
         let algs: Vec<i64> = options.pub_key_cred_params.iter().map(|p| p.alg).collect();
-        let created = passkey::create_credential(origin, &rp_id, &algs, &hash)?;
+        let created = passkey::create_credential_unchecked(&rp_id, &algs, &hash)?;
 
         let user_handle = webauthn::b64url_decode(&options.user.id)?;
         let username = Some(options.user.name.clone())
@@ -406,15 +460,11 @@ impl<S: ItemStore> Vault<S> {
     }
 
     /// Stored passkeys usable for this `navigator.credentials.get()` call.
-    /// Validates the origin/rp_id binding first: a mismatched origin gets an
+    /// The caller's right to the rp_id is verified first: a mismatch gets an
     /// error, never a candidate list.
-    pub fn passkey_candidates(&self, options_json: &str, origin: &str) -> Result<Vec<PasskeyCandidate>, AppError> {
+    pub fn passkey_candidates_as(&self, options_json: &str, caller: &Caller) -> Result<Vec<PasskeyCandidate>, AppError> {
         let options: webauthn::RequestOptions = webauthn::parse(options_json)?;
-        let rp_id = match options.rp_id.as_deref() {
-            Some(id) if !id.is_empty() => id.to_ascii_lowercase(),
-            _ => webauthn::origin_host(origin)?,
-        };
-        passkey::validate_rp_id(origin, &rp_id)?;
+        let rp_id = caller.resolve_rp_id(options.rp_id.as_deref())?;
         let allowed: Vec<Vec<u8>> = options
             .allow_credentials
             .iter()
@@ -438,23 +488,23 @@ impl<S: ItemStore> Vault<S> {
 
     /// Signs the assertion with the chosen candidate. Returns
     /// `AuthenticationResponseJSON`.
-    pub fn passkey_assert(&self, options_json: &str, origin: &str, item_id: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
+    pub fn passkey_assert_as(&self, options_json: &str, caller: &Caller, item_id: &str, client_data_hash: Option<[u8; 32]>) -> Result<String, AppError> {
         let options: webauthn::RequestOptions = webauthn::parse(options_json)?;
-        let candidates = self.passkey_candidates(options_json, origin)?;
+        let requested_rp = caller.resolve_rp_id(options.rp_id.as_deref())?;
+        let candidates = self.passkey_candidates_as(options_json, caller)?;
         if !candidates.iter().any(|c| c.id == item_id) {
             return Err(AppError::Passkey(PasskeyError::RpIdMismatch));
         }
         let Some(VaultItem::Passkey { rp_id, user_handle, credential_id, private_key, .. }) = self.record(item_id)?.item else {
             return Err(AppError::NotFound);
         };
-        let requested_rp = options.rp_id.clone().filter(|id| !id.is_empty()).unwrap_or(webauthn::origin_host(origin)?);
 
         let client_data_json = match client_data_hash {
             Some(_) => None,
-            None => Some(passkey::client_data_json(Ceremony::Get, &options.challenge, origin, false)?),
+            None => Some(passkey::client_data_json(Ceremony::Get, &options.challenge, &caller.client_data_origin(), false)?),
         };
         let hash = client_data_hash.unwrap_or_else(|| passkey::sha256(client_data_json.as_deref().unwrap_or("").as_bytes()));
-        let assertion = passkey::get_assertion(origin, &requested_rp, &rp_id, &private_key, &hash)?;
+        let assertion = passkey::get_assertion_unchecked(&requested_rp, &rp_id, &private_key, &hash)?;
         Ok(webauthn::assertion_response(webauthn::AssertionParts {
             credential_id: &credential_id,
             client_data_json: client_data_json.as_deref(),
@@ -642,6 +692,37 @@ mod tests {
 
         // Passkeys are listed but can't be edited through ItemInput.
         assert!(matches!(vault.update(&candidates[0].id, login("x", "https://x")), Err(AppError::Invalid(_))));
+    }
+
+    #[test]
+    fn android_app_passkeys_require_digital_asset_links() {
+        let (vault, _) = new_vault();
+        let cert = [0x42u8; 32];
+        let fp = passkey::android::fingerprint(&cert);
+        let links = format!(
+            r#"[{{"relation":["delegate_permission/common.get_login_creds"],"target":{{"namespace":"android_app","package_name":"com.bank.app","sha256_cert_fingerprints":["{fp}"]}}}}]"#
+        );
+        let app = Caller::AndroidApp { package: "com.bank.app", cert_sha256: &cert, asset_links_json: &links };
+        let impostor = Caller::AndroidApp { package: "com.evil.app", cert_sha256: &cert, asset_links_json: &links };
+        let create = r#"{"rp":{"id":"bank.com"},"user":{"id":"dQ","name":"roman"},"challenge":"Yw","pubKeyCredParams":[{"type":"public-key","alg":-7}]}"#;
+
+        assert!(vault.passkey_register_as(create, &impostor, None).is_err());
+        let no_rp = r#"{"rp":{},"user":{"id":"dQ","name":"roman"},"challenge":"Yw"}"#;
+        assert!(vault.passkey_register_as(no_rp, &app, None).is_err());
+
+        let response: serde_json::Value = serde_json::from_str(&vault.passkey_register_as(create, &app, None).unwrap()).unwrap();
+        let cdj = String::from_utf8(webauthn::b64url_decode(response["response"]["clientDataJSON"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(cdj.contains("android:apk-key-hash:"), "{cdj}");
+
+        let get = r#"{"challenge":"Yw","rpId":"bank.com"}"#;
+        assert!(vault.passkey_candidates_as(get, &impostor).is_err());
+        let candidates = vault.passkey_candidates_as(get, &app).unwrap();
+        assert_eq!(candidates.len(), 1);
+        // The browser path for the real site sees the same passkey…
+        assert_eq!(vault.passkey_candidates(get, "https://bank.com").unwrap().len(), 1);
+        // …and a browser-supplied client data hash is used as-is.
+        assert!(vault.passkey_assert_as(get, &app, &candidates[0].id, Some([7u8; 32])).is_ok());
+        assert!(vault.passkey_assert_as(get, &impostor, &candidates[0].id, None).is_err());
     }
 
     #[test]

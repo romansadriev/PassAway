@@ -140,16 +140,20 @@ export function PasswordField({
   onChange,
   autoFocus,
   placeholder,
+  ariaLabel,
 }: {
   value: string;
   onChange: (value: string) => void;
   autoFocus?: boolean;
   placeholder?: string;
+  /** Needed when the surrounding <label> also contains buttons. */
+  ariaLabel?: string;
 }) {
   const [visible, setVisible] = useState(false);
   return (
     <div className="input-with-buttons">
       <input
+        aria-label={ariaLabel}
         type={visible ? "text" : "password"}
         value={value}
         onChange={(e) => onChange(e.target.value)}
