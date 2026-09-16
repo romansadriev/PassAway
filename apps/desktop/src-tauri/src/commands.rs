@@ -9,7 +9,7 @@
 use std::fmt::Display;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use zeroize::{Zeroize, Zeroizing};
@@ -416,28 +416,37 @@ fn pick_file(app: &AppHandle, filter_name: &str, extensions: &[&str]) -> Option<
 #[tauri::command]
 pub async fn import_file(app: AppHandle) -> CmdResult<Option<ImportSummary>> {
     let dialogs = app.clone();
-    blocking(&app, move |state| {
+    let summary = blocking(&app, move |state| {
         let Some(path) = pick_file(&dialogs, "Password manager export", &["json", "csv", "xml"]) else {
             return Ok(None);
         };
         let content = read_text_file(&path)?;
         change_vault(state, |v| v.import(&content)).map(Some)
     })
-    .await
+    .await?;
+    // The item list only reloads on this event.
+    if summary.is_some() {
+        let _ = app.emit("vault-changed", ());
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
 pub async fn import_encrypted_file(app: AppHandle, password: String) -> CmdResult<Option<ImportSummary>> {
     let password = Zeroizing::new(password);
     let dialogs = app.clone();
-    blocking(&app, move |state| {
+    let summary = blocking(&app, move |state| {
         let Some(path) = pick_file(&dialogs, "PassAway encrypted backup", &["json"]) else {
             return Ok(None);
         };
         let content = read_text_file(&path)?;
         change_vault(state, |v| v.import_encrypted(&content, &password)).map(Some)
     })
-    .await
+    .await?;
+    if summary.is_some() {
+        let _ = app.emit("vault-changed", ());
+    }
+    Ok(summary)
 }
 
 /// Returns `false` if the user cancelled the save dialog.
