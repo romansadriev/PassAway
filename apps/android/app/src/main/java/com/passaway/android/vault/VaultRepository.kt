@@ -59,6 +59,8 @@ class VaultRepository private constructor(context: Context) {
     suspend fun generatePassword(length: Int = 20, symbols: Boolean = true): String = io { generatePassword(length.toUInt(), symbols) }
     suspend fun importFile(content: String): ImportSummary = changing { Json.importSummary(importFile(content)) }
     suspend fun exportEncrypted(): String = io { exportEncrypted() }
+    /** Readable CSV for another password manager; needs the master password again. */
+    suspend fun exportCsv(password: String): String = io { exportCsv(password) }
     /** Counts and settings for a bug report (JSON); no item contents. */
     suspend fun diagnostics(): String = io { diagnostics() }
 

@@ -172,6 +172,7 @@ function DataSettings() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [backupPassword, setBackupPassword] = useState("");
+  const [csvPassword, setCsvPassword] = useState("");
 
   async function run(action: () => Promise<void>) {
     setMessage(null);
@@ -249,6 +250,35 @@ function DataSettings() {
               }
             >
               Choose backup…
+            </button>
+          </div>
+        </label>
+      </section>
+
+      <section>
+        <h2>Move to another password manager</h2>
+        <p className="muted small">
+          A readable CSV file (Bitwarden's column layout, which Bitwarden, KeePassXC and 1Password import). Anyone who opens this
+          file sees every password, so save it somewhere you control and delete it once the other manager has imported it.
+          Passkeys can't be exported — create them again in the new manager.
+        </p>
+        <label>
+          Master password
+          <div className="input-with-buttons">
+            <input type="password" placeholder="Master password" value={csvPassword} onChange={(e) => setCsvPassword(e.target.value)} />
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy || !csvPassword}
+              onClick={() =>
+                run(async () => {
+                  const saved = await api.exportCsvFile(csvPassword);
+                  setCsvPassword("");
+                  if (saved) setMessage("CSV saved. It contains your passwords in plain text — delete it after importing.");
+                })
+              }
+            >
+              Export passwords as CSV…
             </button>
           </div>
         </label>

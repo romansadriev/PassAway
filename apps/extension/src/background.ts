@@ -595,6 +595,8 @@ async function handlePopup(message: PopupRequest): Promise<unknown> {
     }
     case "exportEncrypted":
       return v.exportEncrypted();
+    case "exportCsv":
+      return v.exportCsv(message.password);
     case "activeTabMatches": {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab?.url || !/^https?:/.test(tab.url)) return { url: null, matches: [] };

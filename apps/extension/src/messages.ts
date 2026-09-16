@@ -102,6 +102,7 @@ export type PopupRequest =
   | { type: "copied" }
   | { type: "importFile"; content: string }
   | { type: "exportEncrypted" }
+  | { type: "exportCsv"; password: string }
   | { type: "setSyncConfig"; json: string }
   | { type: "clearSyncConfig" }
   | { type: "signIn"; emulatorEmail: string | null }

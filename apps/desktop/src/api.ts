@@ -155,6 +155,8 @@ export const api = {
   importFile: () => invoke<ImportSummary | null>("import_file"),
   importEncryptedFile: (password: string) => invoke<ImportSummary | null>("import_encrypted_file", { password }),
   exportEncryptedFile: () => invoke<boolean>("export_encrypted_file"),
+  /** Readable CSV for another password manager; needs the master password again. */
+  exportCsvFile: (password: string) => invoke<boolean>("export_csv_file", { password }),
 
   getSyncConfig: () => invoke<FirebaseConfig | null>("get_sync_config"),
   setSyncConfig: (configJson: string) => invoke<FirebaseConfig>("set_sync_config", { configJson }),

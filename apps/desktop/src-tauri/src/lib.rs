@@ -142,6 +142,7 @@ pub fn run() {
             commands::import_file,
             commands::import_encrypted_file,
             commands::export_encrypted_file,
+            commands::export_csv_file,
             commands::get_sync_config,
             commands::set_sync_config,
             commands::clear_sync_config,

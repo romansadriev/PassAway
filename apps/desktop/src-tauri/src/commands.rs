@@ -471,6 +471,30 @@ pub async fn export_encrypted_file(app: AppHandle) -> CmdResult<bool> {
     .await
 }
 
+/// Plain-text CSV for moving to another password manager. Needs the master
+/// password again; returns `false` if the user cancelled the save dialog.
+#[tauri::command]
+pub async fn export_csv_file(app: AppHandle, password: String) -> CmdResult<bool> {
+    let password = Zeroizing::new(password);
+    let dialogs = app.clone();
+    blocking(&app, move |state| {
+        let csv = Zeroizing::new(with_vault(state, |v| v.export_csv(&password))?);
+        let Some(path) = dialogs
+            .dialog()
+            .file()
+            .set_file_name("passaway-passwords.csv")
+            .add_filter("CSV", &["csv"])
+            .blocking_save_file()
+            .and_then(|path| path.into_path().ok())
+        else {
+            return Ok(false);
+        };
+        std::fs::write(path, csv.as_bytes()).map_err(err)?;
+        Ok(true)
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Sync
 

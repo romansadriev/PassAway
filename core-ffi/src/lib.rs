@@ -451,6 +451,13 @@ impl PassAwayVault {
         self.with_vault(|v| v.export_encrypted())
     }
 
+    /// Plain-text CSV for another password manager: needs the master password
+    /// again, and the caller must warn the user about the file.
+    pub fn export_csv(&self, password: String) -> Result<String> {
+        let password = Zeroizing::new(password);
+        self.with_vault(|v| v.export_csv(&password))
+    }
+
     // --- autofill ------------------------------------------------------------
 
     /// `web_domain` must only be passed for trusted browsers (the app checks

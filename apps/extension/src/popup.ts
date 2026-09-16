@@ -528,6 +528,21 @@ function settingsScreen(status: Status) {
     }),
   );
 
+  const csvPassword = passwordInput("Master password");
+  const csvButton = h("button", { type: "button", class: "secondary" }, "Export passwords as CSV");
+  csvButton.addEventListener("click", () =>
+    busy(csvButton, errors, async () => {
+      const csv = await send<string>({ type: "exportCsv", password: csvPassword.value });
+      const link = h("a", {
+        href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })),
+        download: `passaway-passwords-${new Date().toISOString().slice(0, 10)}.csv`,
+      });
+      link.click();
+      csvPassword.value = "";
+      done("CSV downloaded. It holds your passwords in plain text — delete it once the other manager has imported it.");
+    }),
+  );
+
   const syncNow = h("button", { type: "button" }, "Sync now");
   syncNow.addEventListener("click", () => busy(syncNow, errors, async () => { await send({ type: "syncNow" }); await start(); }));
   const signOut = h("button", { type: "button", class: "secondary" }, "Sign out");
@@ -566,6 +581,14 @@ function settingsScreen(status: Status) {
     fileInput,
     h("h2", {}, "Backup"),
     exportButton,
+    h("h2", {}, "Move to another password manager"),
+    h(
+      "p",
+      { class: "muted small" },
+      "A readable CSV file (Bitwarden's columns). Anyone who opens it sees every password — delete it once the other manager has imported it. Passkeys can't be exported.",
+    ),
+    csvPassword,
+    csvButton,
     h("h2", {}, "Diagnostics"),
     h(
       "p",

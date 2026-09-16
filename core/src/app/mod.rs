@@ -372,6 +372,83 @@ impl<S: ItemStore> Vault<S> {
         serde_json::to_string_pretty(&export).map_err(|e| AppError::Invalid(e.to_string()))
     }
 
+    /// Plain-text CSV for moving to another password manager, in Bitwarden's
+    /// column layout (Bitwarden, KeePassXC and this importer all read it).
+    ///
+    /// Every password ends up in the file unencrypted, so the master password
+    /// is required again here and callers must warn the user to delete the
+    /// file afterwards. Passkeys are left out: their private keys are not
+    /// exportable. Cards become secure notes, which is all the format carries.
+    pub fn export_csv(&self, password: &str) -> Result<String, AppError> {
+        self.verify_master_password(password)?;
+        // One message for every failure mode of the writer: CSV errors quote
+        // the row they choked on, and the rows here are passwords.
+        fn failed<E>(_: E) -> AppError {
+            AppError::Invalid("could not write the CSV file".into())
+        }
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        writer
+            .write_record([
+                "folder",
+                "favorite",
+                "type",
+                "name",
+                "notes",
+                "fields",
+                "reprompt",
+                "login_uri",
+                "login_username",
+                "login_password",
+                "login_totp",
+            ])
+            .map_err(failed)?;
+
+        let note_row = |title: String, body: String| {
+            [
+                String::new(),
+                String::new(),
+                "note".to_string(),
+                title,
+                body,
+                String::new(),
+                "0".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]
+        };
+        for record in self.active_records()? {
+            let row = match record.item.expect("active records carry an item") {
+                VaultItem::Login { title, username, password, url, totp_secret, notes } => [
+                    String::new(),
+                    String::new(),
+                    "login".to_string(),
+                    title,
+                    notes.unwrap_or_default(),
+                    String::new(),
+                    "0".to_string(),
+                    url.unwrap_or_default(),
+                    username,
+                    password,
+                    totp_secret.unwrap_or_default(),
+                ],
+                VaultItem::Note { title, content } => note_row(title, content),
+                VaultItem::Card { title, cardholder_name, number, expiry, cvv, notes } => {
+                    let body = format!("Card number {number}, expires {expiry}, CVV {cvv}, cardholder {cardholder_name}");
+                    note_row(title, match notes {
+                        Some(extra) => format!("{body}\n{extra}"),
+                        None => body,
+                    })
+                }
+                VaultItem::Passkey { .. } => continue,
+            };
+            writer.write_record(&row).map_err(failed)?;
+        }
+        let bytes = writer.into_inner().map_err(failed)?;
+        String::from_utf8(bytes).map_err(failed)
+    }
+
     /// Restores items from an encrypted export, as new items (duplicates of
     /// existing items are skipped). `password` is the master password that
     /// was current when the export was made.
@@ -728,6 +805,63 @@ mod tests {
         assert_eq!(other.import_encrypted(&export, PASSWORD).unwrap().imported, 1);
         assert_eq!(other.list().unwrap()[0].title, "Site");
         assert!(other.import_encrypted("{}", PASSWORD).is_err());
+    }
+
+    #[test]
+    fn csv_export_needs_the_master_password_and_imports_back() {
+        let (vault, _) = new_vault();
+        vault
+            .add_item(VaultItem::Login {
+                title: "Mail".into(),
+                username: "alice".into(),
+                password: "s3cret-Value-42".into(),
+                url: Some("https://mail.example".into()),
+                totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+                notes: Some("line one".into()),
+            })
+            .unwrap();
+        vault.add_item(VaultItem::Note { title: "Door".into(), content: "1234".into() }).unwrap();
+        vault
+            .add_item(VaultItem::Card {
+                title: "Visa".into(),
+                cardholder_name: "R".into(),
+                number: "4111111111111234".into(),
+                expiry: "01/30".into(),
+                cvv: "123".into(),
+                notes: None,
+            })
+            .unwrap();
+        vault
+            .add_item(VaultItem::Passkey {
+                rp_id: "webauthn.io".into(),
+                user_handle: vec![1],
+                credential_id: vec![2],
+                private_key: vec![3],
+                username: Some("alice".into()),
+                created_at: 0,
+            })
+            .unwrap();
+
+        assert!(matches!(vault.export_csv("not the master password"), Err(AppError::WrongPassword)));
+        let csv = vault.export_csv(PASSWORD).unwrap();
+        assert!(csv.contains("s3cret-Value-42"), "the point of this export is readable passwords");
+        assert!(!csv.contains("webauthn.io"), "passkeys can't be exported");
+
+        let (other, _) = Vault::create("another cobalt harbor 9087", KdfProfile::Weak, MemoryStore::new()).unwrap();
+        let summary = other.import(&csv).unwrap();
+        assert_eq!(summary.imported, 3, "login, note and card came back");
+        let restored = other.list().unwrap();
+        let mail = restored.iter().find(|i| i.title == "Mail").unwrap();
+        assert!(mail.has_totp);
+        match other.get(&mail.id).unwrap() {
+            ItemDetail::Login { password, username, notes, .. } => {
+                assert_eq!(password, "s3cret-Value-42");
+                assert_eq!(username, "alice");
+                assert_eq!(notes.as_deref(), Some("line one"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(restored.iter().any(|i| i.title == "Visa" && i.kind == "note"));
     }
 
     #[test]

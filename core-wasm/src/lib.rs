@@ -234,6 +234,13 @@ impl WasmVault {
         self.with(|v| v.export_encrypted())
     }
 
+    /// Plain-text CSV for another password manager: needs the master password
+    /// again, and the caller must warn the user about the file.
+    #[wasm_bindgen(js_name = exportCsv)]
+    pub fn export_csv(&self, password: &str) -> Result<String, JsError> {
+        self.with(|v| v.export_csv(password))
+    }
+
     #[wasm_bindgen(js_name = importEncrypted)]
     pub fn import_encrypted(&self, json: &str, password: &str) -> Result<String, JsError> {
         to_json(&self.with(|v| v.import_encrypted(json, password))?)

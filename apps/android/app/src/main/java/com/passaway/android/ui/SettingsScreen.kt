@@ -220,6 +220,7 @@ private fun SyncSection(repo: VaultRepository, activity: FragmentActivity, statu
 @Composable
 private fun DataSection(repo: VaultRepository, activity: FragmentActivity) {
     val action = rememberActionState()
+    var csvPassword by remember { mutableStateOf("") }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             action.run {
@@ -240,6 +241,16 @@ private fun DataSection(repo: VaultRepository, activity: FragmentActivity) {
             }
         }
     }
+    val csvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) {
+            action.run {
+                val csv = repo.exportCsv(csvPassword)
+                withContext(Dispatchers.IO) { activity.contentResolver.openOutputStream(uri)!!.use { it.write(csv.toByteArray()) } }
+                csvPassword = ""
+                action.info = "CSV saved. It holds your passwords in plain text — delete it once the other manager has imported it."
+            }
+        }
+    }
     Section("Import & backup") {
         Muted("Import Bitwarden JSON, Chrome/Edge CSV or KeePass XML/CSV exports.")
         Button(onClick = { importLauncher.launch(arrayOf("application/json", "text/csv", "text/comma-separated-values", "text/xml", "application/xml", "*/*")) }, modifier = Modifier.fillMaxWidth()) {
@@ -248,6 +259,16 @@ private fun DataSection(repo: VaultRepository, activity: FragmentActivity) {
         OutlinedButton(onClick = { exportLauncher.launch("passaway-backup.json") }, modifier = Modifier.fillMaxWidth()) {
             Text("Export encrypted backup")
         }
+        Muted(
+            "Moving to another password manager? A readable CSV (Bitwarden's columns) exports your logins and notes. " +
+                "Anyone who opens that file sees every password — delete it once the other manager has imported it. Passkeys can't be exported.",
+        )
+        PasswordField(csvPassword, { csvPassword = it }, "Master password")
+        OutlinedButton(
+            onClick = { csvLauncher.launch("passaway-passwords.csv") },
+            enabled = !action.busy && csvPassword.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Export passwords as CSV") }
         InfoText(action.info)
         ErrorText(action.error)
     }

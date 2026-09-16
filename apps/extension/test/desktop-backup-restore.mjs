@@ -24,6 +24,7 @@ const desktopExe = path.join(repo, "target", "release", "desktop.exe");
 const dialogScript = path.join(import.meta.dirname, "dialog-type.ps1");
 const backupDir = await mkdtemp(path.join(tmpdir(), "passaway-backup-"));
 const backupFile = path.join(backupDir, "passaway-backup.json");
+const csvFile = path.join(backupDir, "passaway-passwords.csv");
 
 const PASSWORD_A = "demo lantern harbor 5512";
 const PASSWORD_B = "other velvet meadow 9043";
@@ -139,6 +140,24 @@ try {
       assert.ok(!dump.includes(secret), `plaintext "${secret}" found in the backup file`);
     }
     assert.ok(dump.includes("passaway-encrypted-export"), "backup is a PassAway export");
+  });
+
+  await step("vault A: a wrong master password exports no CSV", async () => {
+    await a.page.getByPlaceholder("Master password", { exact: true }).fill("definitely not the password");
+    await a.page.getByRole("button", { name: /Export passwords as CSV/ }).click();
+    await a.page.getByText(/wrong master password/i).waitFor({ timeout: 30_000 });
+  });
+
+  await step("vault A: the CSV export is readable, for another password manager", async () => {
+    await a.page.getByPlaceholder("Master password", { exact: true }).fill(PASSWORD_A);
+    await a.page.getByRole("button", { name: /Export passwords as CSV/ }).click();
+    answerFileDialog(a.pid, csvFile);
+    await a.page.getByText(/CSV saved/).waitFor({ timeout: 60_000 });
+    const csv = await readFile(csvFile, "utf8");
+    assert.match(csv, /^folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp/);
+    for (const value of [LOGIN.title, LOGIN.username, LOGIN.password, LOGIN.url, NOTE.title, NOTE.text]) {
+      assert.ok(csv.includes(value), `CSV is missing ${value}`);
+    }
   });
 
   await a.close();
