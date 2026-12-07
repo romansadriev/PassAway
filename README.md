@@ -1,5 +1,18 @@
 # PassAway
 
+> **⚠️ Personal project, not independently audited.** PassAway is a portfolio piece: a password
+> manager I built for my own use. Its security has not been reviewed by an independent auditor,
+> the version is 0.1, and there are no store releases (Chrome Web Store, Google Play).
+> Do not use it for real passwords unless you have reviewed the code yourself.
+>
+> **⚠️ Личный проект, независимая проверка безопасности не проводилась.** Это портфолио:
+> менеджер паролей для собственного использования, версия 0.1, в магазинах приложений не
+> публикуется. Не храните в нём настоящие пароли, если сами не проверили код.
+
+**In English:** an end-to-end encrypted password manager for Windows (Tauri + React), Android
+(Kotlin/Compose) and Chrome (MV3), with a shared Rust core (Argon2id, XChaCha20-Poly1305,
+BIP39 recovery kit, TOTP, passkeys) and sync through your own Firebase project — no server of its own.
+
 Личный менеджер паролей для **Windows, Android и Chrome** с end-to-end
 шифрованием и синхронизацией через ваш собственный проект Firebase — без
 своего сервера. Полное техническое задание: [ТЗ.md](ТЗ.md), решения и
